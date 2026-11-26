@@ -3701,6 +3701,18 @@ impl TaskwarriorTui {
     Some(command)
   }
 
+  fn started_agent_handoff(&self) -> bool {
+    let Some(task) = self.task_current() else { return false };
+    if task.start().is_none() || !has_tag(&task, "piotr") {
+      return false;
+    }
+    matches!(task.uda().get("kind"), Some(UDAValue::Str(kind)) if kind == "agent")
+      || task.annotations().into_iter().flatten().any(|annotation| {
+        let text = annotation.description().trim_start();
+        text.starts_with("agent:") || text.starts_with("agent-brief:") || (text.starts_with("cmd:") && text.contains("__spawn_agent.sh"))
+      })
+  }
+
   fn handoff_floater_toggle_command(&self) -> Option<std::process::Command> {
     let task = self.tasks.get(self.current_selection)?;
     let mut command = std::process::Command::new(dirs::home_dir()?.join("dev/dotfiles/scripts/__handoff_floater.sh"));
@@ -3949,6 +3961,13 @@ impl TaskwarriorTui {
   }
 
   async fn task_start_stop_or_shortcut(&mut self) -> Result<(), String> {
+    if self.marked.is_empty()
+      && self.started_agent_handoff()
+      && let Some(command) = self.handoff_navigation_command()
+    {
+      self.queue_write(TaskWrite::new("Handoff", true, Select::Nothing, (command, None)), &[]);
+      return Ok(());
+    }
     // A project header has nothing to start; s opens its brief, as b does.
     if self.report == "myprojects"
       && self.marked.is_empty()
@@ -6414,6 +6433,7 @@ mod tests {
     test_sync_issue_background().await;
     test_sync_confirmation_expires().await;
     test_handoff_start_stop_dispatch().await;
+    test_started_agent_handoff_s_opens_navigator().await;
     test_grouped_handoffs_and_dispatch().await;
     test_project_tab_restores_task_report().await;
     test_project_controls_and_columns().await;
@@ -7254,6 +7274,36 @@ mod tests {
     assert_eq!(writes.len(), 1);
     assert_eq!(writes[0].label, "Start/stop");
     assert!(writes[0].cmd.get_args().any(|arg| arg == "stop"));
+  }
+
+  async fn test_started_agent_handoff_s_opens_navigator() {
+    use task_hookrs::annotation::Annotation;
+    for note in [
+      "agent: old-name",
+      "agent-brief: do work",
+      "cmd: ~/.claude/scripts/__spawn_agent.sh --name worker",
+    ] {
+      let mut app = TaskwarriorTui::new("next", false).await.unwrap();
+      let (jobs, queue) = std::sync::mpsc::channel();
+      let (_sender, results) = tokio::sync::mpsc::unbounded_channel();
+      app.worker = Some(Worker { jobs, results });
+      app.report = "handoffs".into();
+      app.current_selection = 0;
+      add_tag(&mut app.tasks[0], "piotr".into());
+      app.tasks[0].set_start(Some(chrono::Utc::now().naive_utc()));
+      let entry = app.tasks[0].entry().clone();
+      app.tasks[0].set_annotations::<_, Annotation>(Some(vec![Annotation::new(entry, note.into())]));
+      app.handle_input(KeyCode::Char('s')).await.unwrap();
+      let write = queue
+        .try_iter()
+        .find_map(|(_, job)| match job {
+          Job::Write(w) => Some(w),
+          _ => None,
+        })
+        .unwrap();
+      assert_eq!(write.label, "Handoff");
+      assert!(write.cmd.get_program().to_string_lossy().ends_with("__handoff_navigate.sh"));
+    }
   }
 
   async fn test_grouped_handoffs_and_dispatch() {
