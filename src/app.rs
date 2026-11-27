@@ -2222,7 +2222,12 @@ impl TaskwarriorTui {
     if self.report == "myprojects" && has_tag(task, "view") {
       return base_style;
     }
-    base_style.patch(self.style_for_task(task))
+    let style = base_style.patch(self.style_for_task(task));
+    if self.report == "handoffs" && has_tag(task, "settled") {
+      style.add_modifier(Modifier::DIM)
+    } else {
+      style
+    }
   }
 
   pub fn calculate_widths(config: &Config, tasks: &[Vec<String>], headers: &[String], columns: &[String], maximum_column_width: u16) -> Vec<usize> {
@@ -2292,7 +2297,17 @@ impl TaskwarriorTui {
     }
 
     let body = Rect::new(rect.x, rect.y.saturating_add(1), rect.width, rect.height.saturating_sub(1));
-    let needs_scrollbar = tasks.len() > usize::from(body.height);
+    let group_count = if self.report == "handoffs" {
+      self
+        .tasks
+        .iter()
+        .map(|t| (has_tag(t, "settled"), crate::handoff_board::stream(t)))
+        .collect::<HashSet<_>>()
+        .len()
+    } else {
+      0
+    };
+    let needs_scrollbar = tasks.len() + group_count > usize::from(body.height);
     let table_rect = Rect {
       width: rect.width.saturating_sub(u16::from(needs_scrollbar)),
       ..rect
@@ -2308,13 +2323,30 @@ impl TaskwarriorTui {
     }
     let selected = self.current_selection;
     let header = headers.iter();
+    let mut expanded: Vec<(Option<usize>, Vec<String>)> = Vec::new();
+    let mut previous: Option<(bool, String)> = None;
+    for (i, row) in tasks.iter().enumerate() {
+      if self.report == "handoffs" {
+        let task = &self.tasks[i];
+        let group = (has_tag(task, "settled"), crate::handoff_board::stream(task));
+        if previous.as_ref() != Some(&group) {
+          let mut heading = vec![String::new(); headers.len()];
+          heading[3] = format!("{}{}", if group.0 { "obsolete: " } else { "" }, group.1);
+          expanded.push((None, heading));
+          previous = Some(group);
+        }
+      }
+      expanded.push((Some(i), row.clone()));
+    }
     let mut rows = vec![];
     let mut highlight_style = Style::default();
     let mut pos = 0;
-    for (i, task) in tasks.iter().enumerate() {
-      let style = self.tasks.get(i).map(|task| self.task_report_row_style(i, task)).unwrap_or_default();
-      if i == selected {
-        pos = i;
+    for (physical, (index, task)) in expanded.iter().enumerate() {
+      let style = index
+        .and_then(|i| self.tasks.get(i).map(|task| self.task_report_row_style(i, task)))
+        .unwrap_or_else(|| Style::default().add_modifier(Modifier::BOLD));
+      if *index == Some(selected) {
+        pos = physical;
         highlight_style = style.patch(self.config.uda_style_report_selection);
         if self.config.uda_selection_bold {
           highlight_style = highlight_style.add_modifier(Modifier::BOLD);
@@ -2364,11 +2396,26 @@ impl TaskwarriorTui {
         None
       });
 
-    f.render_stateful_widget(t, table_rect, &mut self.task_table_state);
-    self.handoff_selected_row_y = self
-      .task_table_state
-      .current_selection()
-      .and_then(|selected| selected_row_screen_y(rect.y, 1, self.task_table_state.offset(), selected).map(|y| (selected, y)));
+    if self.report == "handoffs" {
+      let mut physical_state = TaskwarriorTuiTableState::default();
+      physical_state.select(Some(pos));
+      if matches!(self.task_table_state.mode(), TableMode::MultipleSelection) {
+        physical_state.multiple_selection();
+      }
+      for marked in self.task_table_state.marked() {
+        if let Some(p) = expanded.iter().position(|(index, _)| *index == Some(*marked)) {
+          physical_state.mark(Some(p));
+        }
+      }
+      f.render_stateful_widget(t, table_rect, &mut physical_state);
+      self.handoff_selected_row_y = selected_row_screen_y(rect.y, 1, physical_state.offset(), pos).map(|y| (selected, y));
+    } else {
+      f.render_stateful_widget(t, table_rect, &mut self.task_table_state);
+      self.handoff_selected_row_y = self
+        .task_table_state
+        .current_selection()
+        .and_then(|selected| selected_row_screen_y(rect.y, 1, self.task_table_state.offset(), selected).map(|y| (selected, y)));
+    }
     // Publish after rendering: only now is the selected row's screen line known.
     let row = self
       .handoff_selected_row_y
@@ -2376,7 +2423,7 @@ impl TaskwarriorTui {
     let selection = self.tasks.get(self.current_selection).map(|task| (*task.uuid(), row));
     self.selection_publisher.publish(selection);
     if needs_scrollbar {
-      let mut widget = Scrollbar::new(pos, tasks.iter().len());
+      let mut widget = Scrollbar::new(pos, expanded.len());
       widget.pos_style = self.config.uda_style_report_scrollbar;
       widget.pos_symbol.clone_from(&self.config.uda_scrollbar_indicator);
       widget.area_style = self.config.uda_style_report_scrollbar_area;
@@ -2386,6 +2433,28 @@ impl TaskwarriorTui {
   }
 
   fn get_task_report(&mut self) -> (Vec<Vec<String>>, Vec<String>, Vec<String>) {
+    if self.report == "handoffs" {
+      let columns = ["seq", "issue", "piotr_step", "description", "result"];
+      let rows = self
+        .tasks
+        .iter()
+        .map(|task| {
+          let mut row: Vec<String> = columns
+            .iter()
+            .map(|c| self.task_report_table.get_string_attribute(c, task, &self.tasks))
+            .collect();
+          if has_tag(task, "settled") {
+            row[3] = format!("obsolete: press d | {}", row[3]);
+          }
+          row
+        })
+        .collect();
+      return (
+        rows,
+        ["Seq", "Issue", "Step", "Desc", "Result"].iter().map(|s| s.to_string()).collect(),
+        columns.iter().map(|s| s.to_string()).collect(),
+      );
+    }
     if self.report == "myprojects" {
       let context = if self.project_input.is_empty() {
         &self.tasks
@@ -3496,6 +3565,9 @@ impl TaskwarriorTui {
           // after their write arrives; see JobResult::Export.
           if !self.hidden_tasks.is_empty() {
             imported.retain(|t| !self.hidden_tasks.contains_key(t.uuid()));
+          }
+          if self.report == "handoffs" {
+            crate::handoff_board::arrange(&mut imported);
           }
           self.tasks = if self.report == "myprojects" {
             if !self.project_input.is_empty() {
@@ -6870,7 +6942,9 @@ mod tests {
     terminal.draw(|f| app.draw(f)).unwrap();
     let buffer = terminal.backend().buffer();
     let first_row = (0..94).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
-    assert!(first_row.contains("pane-row-00"), "stale scroll offset: {first_row}");
+    assert!(first_row.contains("other"), "stream heading missing: {first_row}");
+    let second_row = (0..94).map(|x| buffer[(x, 3)].symbol()).collect::<String>();
+    assert!(second_row.contains("pane-row-00"), "stale scroll offset: {second_row}");
 
     // A shortcut request uses the same report selection path as the menu.
     app.config.uda_report_contexts.insert("all".into(), "none".into());

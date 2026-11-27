@@ -11,6 +11,7 @@ mod completion;
 mod config;
 mod datetime;
 mod event;
+mod handoff_board;
 mod help;
 mod history;
 mod keyconfig;
