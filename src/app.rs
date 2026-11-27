@@ -2331,7 +2331,7 @@ impl TaskwarriorTui {
         let group = (has_tag(task, "settled"), crate::handoff_board::stream(task));
         if previous.as_ref() != Some(&group) {
           let mut heading = vec![String::new(); headers.len()];
-          heading[3] = format!("{}{}", if group.0 { "obsolete: " } else { "" }, group.1);
+          heading[3] = format!("{}{}", if group.0 { "obsolete: " } else { "" }, crate::handoff_board::heading(&group.1));
           expanded.push((None, heading));
           previous = Some(group);
         }

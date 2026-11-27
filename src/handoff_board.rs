@@ -15,6 +15,23 @@ pub fn stream(task: &Task) -> String {
   if s.trim().is_empty() { "other".into() } else { s }
 }
 
+pub fn status_line(root: &std::path::Path, name: &str) -> Option<String> {
+  if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    return None;
+  }
+  let contents = std::fs::read_to_string(root.join(format!("{name}.status"))).ok()?;
+  contents.lines().next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+pub fn heading(name: &str) -> String {
+  let state = std::env::var_os("XDG_STATE_HOME")
+    .map(std::path::PathBuf::from)
+    .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".local/state")));
+  state
+    .and_then(|root| status_line(&root.join("gordon/streams"), name))
+    .unwrap_or_else(|| name.to_string())
+}
+
 pub fn arrange(tasks: &mut [Task]) {
   tasks.sort_by_key(|task| {
     let s = stream(task);
@@ -51,6 +68,16 @@ mod tests {
       t.set_tags(Some(vec!["settled".to_string()]));
     }
     t
+  }
+  #[test]
+  fn status_reads_one_line_and_rejects_paths() {
+    let dir = std::env::temp_dir().join(format!("handoff-status-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("verifier.status"), "verifier: staging running\nignored\n").unwrap();
+    assert_eq!(status_line(&dir, "verifier").as_deref(), Some("verifier: staging running"));
+    assert_eq!(status_line(&dir, "../verifier"), None);
+    assert_eq!(status_line(&dir, "missing"), None);
+    std::fs::remove_dir_all(dir).unwrap();
   }
   #[test]
   fn priority_breaks_sequence_ties() {
