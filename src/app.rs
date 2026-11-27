@@ -2223,7 +2223,7 @@ impl TaskwarriorTui {
       return base_style;
     }
     let style = base_style.patch(self.style_for_task(task));
-    if self.report == "handoffs" && has_tag(task, "settled") {
+    if crate::handoff_board::is_handoffs(&self.report) && has_tag(task, "settled") {
       style.add_modifier(Modifier::DIM)
     } else {
       style
@@ -2297,17 +2297,7 @@ impl TaskwarriorTui {
     }
 
     let body = Rect::new(rect.x, rect.y.saturating_add(1), rect.width, rect.height.saturating_sub(1));
-    let group_count = if self.report == "handoffs" {
-      self
-        .tasks
-        .iter()
-        .map(|t| (has_tag(t, "settled"), crate::handoff_board::stream(t)))
-        .collect::<HashSet<_>>()
-        .len()
-    } else {
-      0
-    };
-    let needs_scrollbar = tasks.len() + group_count > usize::from(body.height);
+    let needs_scrollbar = tasks.len() > usize::from(body.height);
     let table_rect = Rect {
       width: rect.width.saturating_sub(u16::from(needs_scrollbar)),
       ..rect
@@ -2324,18 +2314,7 @@ impl TaskwarriorTui {
     let selected = self.current_selection;
     let header = headers.iter();
     let mut expanded: Vec<(Option<usize>, Vec<String>)> = Vec::new();
-    let mut previous: Option<(bool, String)> = None;
     for (i, row) in tasks.iter().enumerate() {
-      if self.report == "handoffs" {
-        let task = &self.tasks[i];
-        let group = (has_tag(task, "settled"), crate::handoff_board::stream(task));
-        if previous.as_ref() != Some(&group) {
-          let mut heading = vec![String::new(); headers.len()];
-          heading[3] = format!("{}{}", if group.0 { "obsolete: " } else { "" }, crate::handoff_board::heading(&group.1));
-          expanded.push((None, heading));
-          previous = Some(group);
-        }
-      }
       expanded.push((Some(i), row.clone()));
     }
     let mut rows = vec![];
@@ -2396,7 +2375,7 @@ impl TaskwarriorTui {
         None
       });
 
-    if self.report == "handoffs" {
+    if crate::handoff_board::is_handoffs(&self.report) {
       let mut physical_state = TaskwarriorTuiTableState::default();
       physical_state.select(Some(pos));
       if matches!(self.task_table_state.mode(), TableMode::MultipleSelection) {
@@ -2433,8 +2412,17 @@ impl TaskwarriorTui {
   }
 
   fn get_task_report(&mut self) -> (Vec<Vec<String>>, Vec<String>, Vec<String>) {
-    if self.report == "handoffs" {
-      let columns = ["seq", "issue", "kind", "description", "result"];
+    if crate::handoff_board::is_handoffs(&self.report) {
+      let columns: Vec<&str> = if self.report == "handoffs-area" {
+        vec!["stream", "seq", "kind", "issue", "description", "result"]
+      } else {
+        vec!["stream", "kind", "issue", "description", "result"]
+      };
+      let labels: Vec<&str> = if self.report == "handoffs-area" {
+        vec!["  Area", "Seq", "Kind", "Issue", "Desc", "Result"]
+      } else {
+        vec!["  Area", "Kind", "Issue", "Desc", "Result"]
+      };
       let rows = self
         .tasks
         .iter()
@@ -2443,24 +2431,23 @@ impl TaskwarriorTui {
             .iter()
             .map(|c| self.task_report_table.get_string_attribute(c, task, &self.tasks))
             .collect();
-          if row[1].is_empty() {
-            row[1] = "-".into();
-          }
-          if row[4].is_empty() {
-            row[4] = "-".into();
+          if row[0].is_empty() {
+            row[0] = "other".into();
           }
           if has_tag(task, "settled") {
-            row[3] = format!("obsolete: press d | {}", row[3]);
+            let desc = columns.iter().position(|c| *c == "description").unwrap();
+            row[desc] = format!("obsolete: press d | {}", row[desc]);
           }
           row
         })
         .collect();
       return (
         rows,
-        ["  Seq", "Issue", "Kind", "Desc", "Result"].iter().map(|s| s.to_string()).collect(),
+        labels.iter().map(|s| s.to_string()).collect(),
         columns.iter().map(|s| s.to_string()).collect(),
       );
     }
+
     if self.report == "myprojects" {
       let context = if self.project_input.is_empty() {
         &self.tasks
@@ -2912,7 +2899,8 @@ impl TaskwarriorTui {
           items.extend([("^O zoom".to_string(), false), ("O collapse".to_string(), false)]);
         }
         items.push((format!("{} filter", key(self.keyconfig.filter)), false));
-        let handoff = self.report == "handoffs" || (projects && self.task_current().is_some_and(|task| has_tag(&task, "piotr")));
+        let handoff =
+          crate::handoff_board::is_handoffs(&self.report) || (projects && self.task_current().is_some_and(|task| has_tag(&task, "piotr")));
         let legend = if handoff {
           self.config.legend("handoffs")
         } else if projects {
@@ -3572,8 +3560,8 @@ impl TaskwarriorTui {
           if !self.hidden_tasks.is_empty() {
             imported.retain(|t| !self.hidden_tasks.contains_key(t.uuid()));
           }
-          if self.report == "handoffs" {
-            crate::handoff_board::arrange(&mut imported);
+          if crate::handoff_board::is_handoffs(&self.report) {
+            crate::handoff_board::arrange(&mut imported, &self.report);
           }
           self.tasks = if self.report == "myprojects" {
             if !self.project_input.is_empty() {
@@ -6948,9 +6936,7 @@ mod tests {
     terminal.draw(|f| app.draw(f)).unwrap();
     let buffer = terminal.backend().buffer();
     let first_row = (0..94).map(|x| buffer[(x, 2)].symbol()).collect::<String>();
-    assert!(first_row.contains("other"), "stream heading missing: {first_row}");
-    let second_row = (0..94).map(|x| buffer[(x, 3)].symbol()).collect::<String>();
-    assert!(second_row.contains("pane-row-00"), "stale scroll offset: {second_row}");
+    assert!(first_row.contains("pane-row-00"), "stale scroll offset: {first_row}");
 
     // A shortcut request uses the same report selection path as the menu.
     app.config.uda_report_contexts.insert("all".into(), "none".into());

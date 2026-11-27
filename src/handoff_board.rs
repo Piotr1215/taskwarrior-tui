@@ -32,17 +32,45 @@ pub fn heading(name: &str) -> String {
     .unwrap_or_else(|| name.to_string())
 }
 
-pub fn arrange(tasks: &mut [Task]) {
-  tasks.sort_by_key(|task| {
-    let s = stream(task);
-    let seq = value(task, "seq").parse::<u64>().unwrap_or(u64::MAX);
-    let priority = match task.priority().map(String::as_str) {
+pub fn is_handoffs(report: &str) -> bool {
+  matches!(report, "handoffs" | "handoffs-area" | "handoffs-kind" | "handoffs-issue")
+}
+
+pub fn arrange(tasks: &mut [Task], report: &str) {
+  fn priority(task: &Task) -> u8 {
+    match task.priority().map(String::as_str) {
       Some("H") => 0,
       Some("M") => 1,
       Some("L") => 2,
       _ => 3,
+    }
+  }
+  tasks.sort_by(|a, b| {
+    let settled = has_tag(a, "settled").cmp(&has_tag(b, "settled"));
+    let primary = match report {
+      "handoffs-area" => {
+        let sa = value(a, "stream");
+        let sb = value(b, "stream");
+        sa.is_empty().cmp(&sb.is_empty()).then_with(|| sa.cmp(&sb)).then_with(|| {
+          value(a, "seq")
+            .parse::<u64>()
+            .unwrap_or(u64::MAX)
+            .cmp(&value(b, "seq").parse::<u64>().unwrap_or(u64::MAX))
+        })
+      }
+      "handoffs-kind" => value(a, "kind").cmp(&value(b, "kind")),
+      "handoffs-issue" => {
+        let ia = value(a, "issue");
+        let ib = value(b, "issue");
+        ia.is_empty().cmp(&ib.is_empty()).then_with(|| ia.cmp(&ib))
+      }
+      _ => std::cmp::Ordering::Equal,
     };
-    (has_tag(task, "settled"), s == "other", s, seq, priority, *task.uuid())
+    settled
+      .then(primary)
+      .then_with(|| priority(a).cmp(&priority(b)))
+      .then_with(|| (**b.entry()).cmp(&**a.entry()))
+      .then_with(|| a.uuid().cmp(b.uuid()))
   });
 }
 
@@ -86,8 +114,24 @@ mod tests {
     let mut high = task(2, "alpha", 1, false);
     high.set_priority(Some("H"));
     let mut rows = vec![low, high];
-    arrange(&mut rows);
+    arrange(&mut rows, "handoffs-kind");
     assert_eq!(rows[0].uuid().as_u128(), 2);
+  }
+  #[test]
+  fn reports_sort_by_area_kind_issue_and_priority() {
+    let mut a = task(1, "B", 2, false);
+    let mut b = task(2, "A", 1, false);
+    a.set_priority(Some("H"));
+    b.set_priority(Some("L"));
+    a.uda_mut().insert("issue".into(), UDAValue::Str("Z-1".into()));
+    b.uda_mut().insert("issue".into(), UDAValue::Str("A-1".into()));
+    a.uda_mut().insert("kind".into(), UDAValue::Str("page".into()));
+    b.uda_mut().insert("kind".into(), UDAValue::Str("ack".into()));
+    for (report, expected) in [("handoffs", 1), ("handoffs-area", 2), ("handoffs-kind", 2), ("handoffs-issue", 2)] {
+      let mut rows = vec![a.clone(), b.clone()];
+      arrange(&mut rows, report);
+      assert_eq!(rows[0].uuid().as_u128(), expected, "{report}");
+    }
   }
   #[test]
   fn groups_orders_and_sinks_settled() {
@@ -98,7 +142,7 @@ mod tests {
       task(4, "alpha", 1, false),
       task(5, "beta", 1, false),
     ];
-    arrange(&mut rows);
+    arrange(&mut rows, "handoffs-area");
     assert_eq!(rows.iter().map(|t| t.uuid().as_u128()).collect::<Vec<_>>(), vec![4, 2, 5, 1, 3]);
   }
 }
