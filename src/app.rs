@@ -3526,7 +3526,12 @@ impl TaskwarriorTui {
     } else {
       self.filter.trim().to_string()
     };
-    add_report_filter(&mut task, &self.report, &filter);
+    let export_report = if crate::handoff_board::is_handoffs(&self.report) {
+      "handoffs"
+    } else {
+      &self.report
+    };
+    add_report_filter(&mut task, export_report, &filter);
 
     if !self.current_context_filter.trim().is_empty() && self.task_version >= *TASKWARRIOR_VERSION_SUPPORTED {
       if let Some(args) = shlex::split(&self.current_context_filter) {
@@ -3541,7 +3546,7 @@ impl TaskwarriorTui {
     task.arg("export");
 
     if self.task_version >= *TASKWARRIOR_VERSION_SUPPORTED {
-      task.arg(&self.report);
+      task.arg(export_report);
     }
 
     task
@@ -6918,6 +6923,16 @@ mod tests {
       }
       if app.tasks.len() > visible {
         assert_eq!(buffer[(187, 2)].symbol(), app.config.uda_scrollbar_indicator);
+      }
+    }
+    for report in ["handoffs-area", "handoffs-kind", "handoffs-issue"] {
+      app.report = report.into();
+      let command = app.export_command();
+      let args: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+      assert!(args.iter().any(|arg| arg.starts_with("rc.report.handoffs.filter=")));
+      assert!(!args.iter().any(|arg| arg.starts_with(&format!("rc.report.{report}.filter="))));
+      if app.task_version >= *TASKWARRIOR_VERSION_SUPPORTED {
+        assert_eq!(args.last().map(String::as_str), Some("handoffs"));
       }
     }
     app.report = "handoffs".into();
