@@ -2428,13 +2428,7 @@ impl TaskwarriorTui {
         fields.push(("seq", "Seq"));
       }
       let area_column = fields.len();
-      fields.extend([
-        ("stream", "Area"),
-        ("kind", "Kind"),
-        ("issue", "Issue"),
-        ("description", "Desc"),
-        ("result", "Result"),
-      ]);
+      fields.extend([("stream", "Area"), ("kind", "Kind"), ("issue", "Issue"), ("description", "Desc")]);
       let (columns, labels): (Vec<String>, Vec<String>) = fields.into_iter().map(|(column, label)| (column.into(), label.into())).unzip();
       let rows = self
         .tasks
@@ -6921,13 +6915,15 @@ mod tests {
     for report in ["handoffs", "handoffs-area", "handoffs-kind", "handoffs-issue"] {
       app.report = report.into();
       let shows_seq = matches!(report, "handoffs" | "handoffs-area");
-      let (rows, labels, _) = app.get_task_report();
+      let (rows, labels, columns) = app.get_task_report();
       let expected = if shows_seq {
-        vec!["", "Pri", "Seq", "Area", "Kind", "Issue", "Desc", "Result"]
+        vec!["", "Pri", "Seq", "Area", "Kind", "Issue", "Desc"]
       } else {
-        vec!["", "Pri", "Area", "Kind", "Issue", "Desc", "Result"]
+        vec!["", "Pri", "Area", "Kind", "Issue", "Desc"]
       };
       assert_eq!(labels, expected);
+      assert!(!columns.iter().any(|column| column == "result"));
+      assert!(rows.iter().all(|row| row.len() == labels.len()));
       assert!(rows[1][1].is_empty());
       if shows_seq {
         assert_eq!(rows[0][2], "12");
@@ -6954,11 +6950,11 @@ mod tests {
           ("Kind", "ack"),
           ("Issue", "OPS-12"),
           ("Desc", "First title"),
-          ("Result", "Recorded"),
         ] {
           assert_eq!(header.find(label), first.find(value), "{report} {label}");
         }
         assert_eq!(header.find("Area"), second.find("Workspace"));
+        assert!(!header.contains("Result") && !first.contains("Recorded"));
         if shows_seq {
           assert_eq!(header.find("Seq"), first.find("12 "));
         }
