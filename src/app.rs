@@ -2434,7 +2434,7 @@ impl TaskwarriorTui {
 
   fn get_task_report(&mut self) -> (Vec<Vec<String>>, Vec<String>, Vec<String>) {
     if self.report == "handoffs" {
-      let columns = ["seq", "issue", "piotr_step", "description", "result"];
+      let columns = ["seq", "issue", "kind", "description", "result"];
       let rows = self
         .tasks
         .iter()
@@ -2443,6 +2443,12 @@ impl TaskwarriorTui {
             .iter()
             .map(|c| self.task_report_table.get_string_attribute(c, task, &self.tasks))
             .collect();
+          if row[1].is_empty() {
+            row[1] = "-".into();
+          }
+          if row[4].is_empty() {
+            row[4] = "-".into();
+          }
           if has_tag(task, "settled") {
             row[3] = format!("obsolete: press d | {}", row[3]);
           }
@@ -2451,7 +2457,7 @@ impl TaskwarriorTui {
         .collect();
       return (
         rows,
-        ["Seq", "Issue", "Step", "Desc", "Result"].iter().map(|s| s.to_string()).collect(),
+        ["  Seq", "Issue", "Kind", "Desc", "Result"].iter().map(|s| s.to_string()).collect(),
         columns.iter().map(|s| s.to_string()).collect(),
       );
     }
