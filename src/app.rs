@@ -2257,13 +2257,23 @@ impl TaskwarriorTui {
         widths[i] = std::cmp::min(widths[i], *max);
       }
     }
-    for (i, header) in headers.iter().enumerate() {
-      if i == 0 {
-        // always give ID a couple of extra for indicator
-        widths[i] += config.uda_selection_indicator.as_str().width();
-        // if let TableMode::MultipleSelection = self.task_table_state.mode() {
-        //     widths[i] += 2
-        // };
+    if let Some(first) = widths.first_mut() {
+      if columns.first().is_some_and(String::is_empty) {
+        // A dedicated gutter gets the width of the widest marker. The
+        // column spacing supplies its trailing space in every selection mode.
+        *first = [
+          &config.uda_selection_indicator,
+          &config.uda_mark_indicator,
+          &config.uda_unmark_indicator,
+          &config.uda_mark_highlight_indicator,
+          &config.uda_unmark_highlight_indicator,
+        ]
+        .into_iter()
+        .map(|marker| marker.trim_end().width())
+        .max()
+        .unwrap_or_default();
+      } else {
+        *first += config.uda_selection_indicator.width();
       }
     }
 
@@ -2289,7 +2299,7 @@ impl TaskwarriorTui {
   fn draw_task_report(&mut self, f: &mut Frame, rect: Rect) {
     let (tasks, headers, columns) = self.get_task_report();
 
-    if tasks.is_empty() {
+    if tasks.is_empty() || (crate::handoff_board::is_handoffs(&self.report) && usize::from(rect.width) <= headers.len() + 2) {
       self.handoff_selected_row_y = None;
       self.selection_publisher.publish(None);
       f.render_widget(Block::default(), rect);
@@ -2413,39 +2423,45 @@ impl TaskwarriorTui {
 
   fn get_task_report(&mut self) -> (Vec<Vec<String>>, Vec<String>, Vec<String>) {
     if crate::handoff_board::is_handoffs(&self.report) {
-      let columns: Vec<&str> = if self.report == "handoffs-area" {
-        vec!["stream", "seq", "kind", "issue", "description", "result"]
-      } else {
-        vec!["stream", "kind", "issue", "description", "result"]
-      };
-      let labels: Vec<&str> = if self.report == "handoffs-area" {
-        vec!["  Area", "Seq", "Kind", "Issue", "Desc", "Result"]
-      } else {
-        vec!["  Area", "Kind", "Issue", "Desc", "Result"]
-      };
+      let mut fields = vec![("", ""), ("priority", "Pri")];
+      if matches!(self.report.as_str(), "handoffs" | "handoffs-area") {
+        fields.push(("seq", "Seq"));
+      }
+      let area_column = fields.len();
+      fields.extend([
+        ("stream", "Area"),
+        ("kind", "Kind"),
+        ("issue", "Issue"),
+        ("description", "Desc"),
+        ("result", "Result"),
+      ]);
+      let (columns, labels): (Vec<String>, Vec<String>) = fields.into_iter().map(|(column, label)| (column.into(), label.into())).unzip();
       let rows = self
         .tasks
         .iter()
         .map(|task| {
           let mut row: Vec<String> = columns
             .iter()
-            .map(|c| self.task_report_table.get_string_attribute(c, task, &self.tasks))
+            .map(|column| match column.as_str() {
+              "" => String::new(),
+              "priority" => match task.priority().map(String::as_str) {
+                Some(priority @ ("H" | "M" | "L")) => priority.into(),
+                _ => String::new(),
+              },
+              _ => self.task_report_table.get_string_attribute(column, task, &self.tasks),
+            })
             .collect();
-          if row[0].is_empty() {
-            row[0] = "other".into();
+          if row[area_column].is_empty() {
+            row[area_column] = "other".into();
           }
           if has_tag(task, "settled") {
-            let desc = columns.iter().position(|c| *c == "description").unwrap();
+            let desc = columns.iter().position(|c| c == "description").unwrap();
             row[desc] = format!("obsolete: press d | {}", row[desc]);
           }
           row
         })
         .collect();
-      return (
-        rows,
-        labels.iter().map(|s| s.to_string()).collect(),
-        columns.iter().map(|s| s.to_string()).collect(),
-      );
+      return (rows, labels, columns);
     }
 
     if self.report == "myprojects" {
@@ -6419,6 +6435,7 @@ mod tests {
     setup();
 
     test_report_legend_and_pane_fit().await;
+    test_handoff_columns_and_selection_gutter().await;
     test_shortcut_footer_all_views().await;
     test_selected_project_filter_toggle().await;
 
@@ -6881,6 +6898,71 @@ mod tests {
           assert!(footer.contains(if mode == Mode::Timesheet { "scroll" } else { "year" }));
           assert!(footer.contains("quit"));
         }
+      }
+    }
+  }
+
+  async fn test_handoff_columns_and_selection_gutter() {
+    let mut app = TaskwarriorTui::new("next", false).await.unwrap();
+    app.tasks = import(
+      r#"[
+        {"uuid":"00000000-0000-0000-0000-000000000001","status":"pending","entry":"20260101T000000Z",
+         "description":"First title","priority":"H","stream":"Workspace","seq":12,"kind":"ack","issue":"OPS-12","result":"Recorded"},
+        {"uuid":"00000000-0000-0000-0000-000000000002","status":"pending","entry":"20260101T000000Z",
+         "description":"Second title","stream":"Workspace","kind":"ack"}
+      ]"#
+        .as_bytes(),
+    )
+    .unwrap();
+    app.config.uda_selection_indicator = "-> ".into();
+    app.config.uda_mark_highlight_indicator = ">>> ".into();
+    app.update_task_table_state();
+
+    for report in ["handoffs", "handoffs-area", "handoffs-kind", "handoffs-issue"] {
+      app.report = report.into();
+      let shows_seq = matches!(report, "handoffs" | "handoffs-area");
+      let (rows, labels, _) = app.get_task_report();
+      let expected = if shows_seq {
+        vec!["", "Pri", "Seq", "Area", "Kind", "Issue", "Desc", "Result"]
+      } else {
+        vec!["", "Pri", "Area", "Kind", "Issue", "Desc", "Result"]
+      };
+      assert_eq!(labels, expected);
+      assert!(rows[1][1].is_empty());
+      if shows_seq {
+        assert_eq!(rows[0][2], "12");
+        assert!(rows[1][2].is_empty());
+      }
+
+      for mode in [TableMode::SingleSelection, TableMode::MultipleSelection] {
+        if matches!(mode, TableMode::SingleSelection) {
+          app.task_table_state.single_selection();
+        } else {
+          app.task_table_state.multiple_selection();
+          app.task_table_state.mark(Some(0));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(240, 6)).unwrap();
+        terminal.draw(|f| app.draw_task_report(f, f.area())).unwrap();
+        let buffer = terminal.backend().buffer();
+        let line = |y| (0..240).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        let (header, first, second) = (line(0), line(1), line(2));
+        let marker = if matches!(mode, TableMode::SingleSelection) { "-> " } else { ">>> " };
+        assert!(first.starts_with(marker), "{report} {first}");
+        for (label, value) in [
+          ("Pri", "H"),
+          ("Area", "Workspace"),
+          ("Kind", "ack"),
+          ("Issue", "OPS-12"),
+          ("Desc", "First title"),
+          ("Result", "Recorded"),
+        ] {
+          assert_eq!(header.find(label), first.find(value), "{report} {label}");
+        }
+        assert_eq!(header.find("Area"), second.find("Workspace"));
+        if shows_seq {
+          assert_eq!(header.find("Seq"), first.find("12 "));
+        }
+        assert!(second[..header.find("Area").unwrap()].trim().is_empty());
       }
     }
   }
