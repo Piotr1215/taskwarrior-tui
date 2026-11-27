@@ -3701,18 +3701,6 @@ impl TaskwarriorTui {
     Some(command)
   }
 
-  fn started_agent_handoff(&self) -> bool {
-    let Some(task) = self.task_current() else { return false };
-    if task.start().is_none() || !has_tag(&task, "piotr") {
-      return false;
-    }
-    matches!(task.uda().get("kind"), Some(UDAValue::Str(kind)) if kind == "agent")
-      || task.annotations().into_iter().flatten().any(|annotation| {
-        let text = annotation.description().trim_start();
-        text.starts_with("agent:") || text.starts_with("agent-brief:") || (text.starts_with("cmd:") && text.contains("__spawn_agent.sh"))
-      })
-  }
-
   fn handoff_floater_toggle_command(&self) -> Option<std::process::Command> {
     let task = self.tasks.get(self.current_selection)?;
     let mut command = std::process::Command::new(dirs::home_dir()?.join("dev/dotfiles/scripts/__handoff_floater.sh"));
@@ -3961,13 +3949,6 @@ impl TaskwarriorTui {
   }
 
   async fn task_start_stop_or_shortcut(&mut self) -> Result<(), String> {
-    if self.marked.is_empty()
-      && self.started_agent_handoff()
-      && let Some(command) = self.handoff_navigation_command()
-    {
-      self.queue_write(TaskWrite::new("Handoff", true, Select::Nothing, (command, None)), &[]);
-      return Ok(());
-    }
     // A project header has nothing to start; s opens its brief, as b does.
     if self.report == "myprojects"
       && self.marked.is_empty()
@@ -6433,7 +6414,7 @@ mod tests {
     test_sync_issue_background().await;
     test_sync_confirmation_expires().await;
     test_handoff_start_stop_dispatch().await;
-    test_started_agent_handoff_s_opens_navigator().await;
+    test_started_agent_handoff_s_stops().await;
     test_grouped_handoffs_and_dispatch().await;
     test_project_tab_restores_task_report().await;
     test_project_controls_and_columns().await;
@@ -7276,7 +7257,7 @@ mod tests {
     assert!(writes[0].cmd.get_args().any(|arg| arg == "stop"));
   }
 
-  async fn test_started_agent_handoff_s_opens_navigator() {
+  async fn test_started_agent_handoff_s_stops() {
     use task_hookrs::annotation::Annotation;
     for note in [
       "agent: old-name",
@@ -7301,8 +7282,15 @@ mod tests {
           _ => None,
         })
         .unwrap();
-      assert_eq!(write.label, "Handoff");
-      assert!(write.cmd.get_program().to_string_lossy().ends_with("__handoff_navigate.sh"));
+      assert_eq!(write.label, "Start/stop");
+      assert!(write.cmd.get_args().any(|arg| arg == "stop"));
+      assert!(
+        write
+          .cmd
+          .get_envs()
+          .any(|(key, value)| key == "HANDOFF_SWITCH" && value == Some(std::ffi::OsStr::new("1")))
+      );
+      assert!(queue.try_iter().all(|(_, job)| !matches!(job, Job::Write(_))));
     }
   }
 
