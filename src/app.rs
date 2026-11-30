@@ -3957,6 +3957,17 @@ impl TaskwarriorTui {
     Ok(())
   }
 
+  fn normalize_modify_attributes(args: &mut [String], attributes: &str) {
+    for arg in args {
+      if let Some((name, value)) = arg.split_once(':') {
+        let lower = name.to_ascii_lowercase();
+        if name != lower && attributes.lines().any(|attribute| attribute.trim() == lower) {
+          *arg = format!("{lower}:{value}");
+        }
+      }
+    }
+  }
+
   pub fn task_modify(&mut self) -> Result<(), String> {
     if self.tasks.is_empty() {
       return Ok(());
@@ -3967,7 +3978,21 @@ impl TaskwarriorTui {
     let shell = self.modify.as_str().to_string();
 
     let r = match shlex::split(&shell) {
-      Some(cmd) => {
+      Some(mut cmd) => {
+        if cmd.iter().any(|arg| {
+          arg
+            .split_once(':')
+            .is_some_and(|(name, _)| name.bytes().any(|byte| byte.is_ascii_uppercase()))
+        }) {
+          let output = std::process::Command::new(&self.task_exe)
+            .arg("_columns")
+            .output()
+            .map_err(|e| format!("Cannot query task attributes: {e}"))?;
+          if !output.status.success() {
+            return Err(format!("Cannot query task attributes: {}", String::from_utf8_lossy(&output.stderr)));
+          }
+          Self::normalize_modify_attributes(&mut cmd, &String::from_utf8_lossy(&output.stdout));
+        }
         let after = [vec!["modify".to_string()], cmd].concat();
         let cmd = self.task_command(&NO_PROMPTS, &task_uuids, &after);
         self.queue_write(TaskWrite::new("Modify", true, Select::Nothing, cmd), &[]);
@@ -6164,6 +6189,37 @@ mod tests {
     let widths = TaskwarriorTui::calculate_widths(&config, &tasks, &headers, &columns, 60);
     assert!(widths[2] >= tasks[0][2].width());
     assert!(widths[3] >= tasks[0][3].width());
+  }
+
+  #[test]
+  fn test_normalize_modify_attributes() {
+    let mut args: Vec<String> = [
+      "Kind:codex",
+      "Due:tomorrow",
+      "plain",
+      "Note:",
+      "x",
+      "Unknown:value",
+      "Kind:",
+      "text Kind:claude",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    TaskwarriorTui::normalize_modify_attributes(&mut args, "kind\ndue\n");
+    assert_eq!(
+      args,
+      [
+        "kind:codex",
+        "due:tomorrow",
+        "plain",
+        "Note:",
+        "x",
+        "Unknown:value",
+        "kind:",
+        "text Kind:claude"
+      ]
+    );
   }
 
   #[test]
