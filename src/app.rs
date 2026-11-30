@@ -2424,9 +2424,6 @@ impl TaskwarriorTui {
   fn get_task_report(&mut self) -> (Vec<Vec<String>>, Vec<String>, Vec<String>) {
     if crate::handoff_board::is_handoffs(&self.report) {
       let mut fields = vec![("", ""), ("priority", "Pri")];
-      if matches!(self.report.as_str(), "handoffs" | "handoffs-area") {
-        fields.push(("seq", "Seq"));
-      }
       let area_column = fields.len();
       fields.extend([("area", "Area"), ("kind", "Kind"), ("issue", "Issue"), ("description", "Desc")]);
       let (columns, labels): (Vec<String>, Vec<String>) = fields.into_iter().map(|(column, label)| (column.into(), label.into())).unzip();
@@ -6914,21 +6911,13 @@ mod tests {
 
     for report in ["handoffs", "handoffs-area", "handoffs-kind", "handoffs-issue"] {
       app.report = report.into();
-      let shows_seq = matches!(report, "handoffs" | "handoffs-area");
       let (rows, labels, columns) = app.get_task_report();
-      let expected = if shows_seq {
-        vec!["", "Pri", "Seq", "Area", "Kind", "Issue", "Desc"]
-      } else {
-        vec!["", "Pri", "Area", "Kind", "Issue", "Desc"]
-      };
+      let expected = vec!["", "Pri", "Area", "Kind", "Issue", "Desc"];
       assert_eq!(labels, expected);
+      assert!(!columns.iter().any(|column| column == "seq"));
       assert!(!columns.iter().any(|column| column == "result"));
       assert!(rows.iter().all(|row| row.len() == labels.len()));
       assert!(rows[1][1].is_empty());
-      if shows_seq {
-        assert_eq!(rows[0][2], "12");
-        assert!(rows[1][2].is_empty());
-      }
 
       for mode in [TableMode::SingleSelection, TableMode::MultipleSelection] {
         if matches!(mode, TableMode::SingleSelection) {
@@ -6955,9 +6944,7 @@ mod tests {
         }
         assert_eq!(header.find("Area"), second.find("Workspace"));
         assert!(!header.contains("Result") && !first.contains("Recorded"));
-        if shows_seq {
-          assert_eq!(header.find("Seq"), first.find("12 "));
-        }
+        assert!(!header.contains("Seq"));
         assert!(second[..header.find("Area").unwrap()].trim().is_empty());
       }
     }
