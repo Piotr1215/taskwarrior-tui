@@ -2428,7 +2428,7 @@ impl TaskwarriorTui {
         fields.push(("seq", "Seq"));
       }
       let area_column = fields.len();
-      fields.extend([("stream", "Area"), ("kind", "Kind"), ("issue", "Issue"), ("description", "Desc")]);
+      fields.extend([("area", "Area"), ("kind", "Kind"), ("issue", "Issue"), ("description", "Desc")]);
       let (columns, labels): (Vec<String>, Vec<String>) = fields.into_iter().map(|(column, label)| (column.into(), label.into())).unzip();
       let rows = self
         .tasks
@@ -6901,9 +6901,9 @@ mod tests {
     app.tasks = import(
       r#"[
         {"uuid":"00000000-0000-0000-0000-000000000001","status":"pending","entry":"20260101T000000Z",
-         "description":"First title","priority":"H","stream":"Workspace","seq":12,"kind":"ack","issue":"OPS-12","result":"Recorded"},
+         "description":"First title","priority":"H","stream":"unrelated","area":"Workspace","seq":12,"kind":"ack","issue":"OPS-12","result":"Recorded"},
         {"uuid":"00000000-0000-0000-0000-000000000002","status":"pending","entry":"20260101T000000Z",
-         "description":"Second title","stream":"Workspace","kind":"ack"}
+         "description":"Second title","stream":"unrelated","area":"Workspace","kind":"ack"}
       ]"#
         .as_bytes(),
     )

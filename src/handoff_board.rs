@@ -49,8 +49,8 @@ pub fn arrange(tasks: &mut [Task], report: &str) {
     let settled = has_tag(a, "settled").cmp(&has_tag(b, "settled"));
     let primary = match report {
       "handoffs-area" => {
-        let sa = value(a, "stream");
-        let sb = value(b, "stream");
+        let sa = value(a, "area");
+        let sb = value(b, "area");
         sa.is_empty().cmp(&sb.is_empty()).then_with(|| sa.cmp(&sb)).then_with(|| {
           value(a, "seq")
             .parse::<u64>()
@@ -90,6 +90,7 @@ mod tests {
       .unwrap();
     if !stream.is_empty() {
       t.uda_mut().insert("stream".into(), UDAValue::Str(stream.into()));
+      t.uda_mut().insert("area".into(), UDAValue::Str(stream.into()));
     }
     t.uda_mut().insert("seq".into(), UDAValue::U64(seq));
     if settled {
@@ -121,6 +122,8 @@ mod tests {
   fn reports_sort_by_area_kind_issue_and_priority() {
     let mut a = task(1, "B", 2, false);
     let mut b = task(2, "A", 1, false);
+    a.uda_mut().insert("stream".into(), UDAValue::Str("A".into()));
+    b.uda_mut().insert("stream".into(), UDAValue::Str("B".into()));
     a.set_priority(Some("H"));
     b.set_priority(Some("L"));
     a.uda_mut().insert("issue".into(), UDAValue::Str("Z-1".into()));
