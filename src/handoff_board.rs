@@ -36,6 +36,17 @@ pub fn is_handoffs(report: &str) -> bool {
   matches!(report, "handoffs" | "handoffs-area" | "handoffs-kind" | "handoffs-issue")
 }
 
+fn slack_draft(task: &Task) -> bool {
+  has_tag(task, "draft")
+    && task
+      .annotations()
+      .into_iter()
+      .flatten()
+      .filter(|note| note.description().trim_start().to_lowercase().starts_with("target:"))
+      .max_by_key(|note| **note.entry())
+      .is_some_and(|note| note.description().trim_start()[7..].trim_start().starts_with("slack:"))
+}
+
 pub fn arrange(tasks: &mut [Task], report: &str) {
   fn priority(task: &Task) -> u8 {
     match task.priority().map(String::as_str) {
@@ -46,7 +57,10 @@ pub fn arrange(tasks: &mut [Task], report: &str) {
     }
   }
   tasks.sort_by(|a, b| {
-    let settled = has_tag(a, "settled").cmp(&has_tag(b, "settled"));
+    let slack_a = report == "handoffs" && slack_draft(a);
+    let slack_b = report == "handoffs" && slack_draft(b);
+    let slack = slack_b.cmp(&slack_a);
+    let settled = (!slack_a && has_tag(a, "settled")).cmp(&(!slack_b && has_tag(b, "settled")));
     let primary = match report {
       "handoffs-area" => {
         let sa = value(a, "area");
@@ -66,7 +80,8 @@ pub fn arrange(tasks: &mut [Task], report: &str) {
       }
       _ => std::cmp::Ordering::Equal,
     };
-    settled
+    slack
+      .then(settled)
       .then(primary)
       .then_with(|| priority(a).cmp(&priority(b)))
       .then_with(|| (**b.entry()).cmp(&**a.entry()))
@@ -135,6 +150,23 @@ mod tests {
       arrange(&mut rows, report);
       assert_eq!(rows[0].uuid().as_u128(), expected, "{report}");
     }
+  }
+  #[test]
+  fn default_handoffs_put_slack_drafts_first() {
+    use task_hookrs::annotation::Annotation;
+    let mut normal = task(1, "", 1, false);
+    normal.set_priority(Some("H"));
+    let mut low = task(2, "", 1, false);
+    low.set_priority(Some("L"));
+    low.set_tags(Some(vec!["draft".to_string()]));
+    low.set_annotations::<_, Annotation>(Some(vec![Annotation::new(low.entry().clone(), "target: slack:C/top".into())]));
+    let mut high = task(3, "", 1, true);
+    high.set_priority(Some("H"));
+    high.set_tags(Some(vec!["draft".to_string(), "settled".to_string()]));
+    high.set_annotations::<_, Annotation>(Some(vec![Annotation::new(high.entry().clone(), "target: slack:C/top".into())]));
+    let mut rows = vec![normal, low, high];
+    arrange(&mut rows, "handoffs");
+    assert_eq!(rows.iter().map(|t| t.uuid().as_u128()).collect::<Vec<_>>(), vec![3, 2, 1]);
   }
   #[test]
   fn groups_orders_and_sinks_settled() {
