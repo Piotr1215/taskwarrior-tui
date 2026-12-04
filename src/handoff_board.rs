@@ -63,7 +63,7 @@ pub fn arrange(tasks: &mut Vec<Task>, report: &str) {
     let slack_a = report == "handoffs" && slack_draft(a);
     let slack_b = report == "handoffs" && slack_draft(b);
     let slack = slack_b.cmp(&slack_a);
-    let settled = (!slack_a && has_tag(a, "settled")).cmp(&(!slack_b && has_tag(b, "settled")));
+    let settled = has_tag(a, "settled").cmp(&has_tag(b, "settled"));
     let primary = match report {
       "handoffs-area" => {
         let sa = value(a, "area");
@@ -83,8 +83,8 @@ pub fn arrange(tasks: &mut Vec<Task>, report: &str) {
       }
       _ => std::cmp::Ordering::Equal,
     };
-    slack
-      .then(settled)
+    settled
+      .then(slack)
       .then(primary)
       .then_with(|| priority(a).cmp(&priority(b)))
       .then_with(|| (**b.entry()).cmp(&**a.entry()))
@@ -169,7 +169,27 @@ mod tests {
     high.set_annotations::<_, Annotation>(Some(vec![Annotation::new(high.entry().clone(), "target: slack:C/top".into())]));
     let mut rows = vec![normal, low, high];
     arrange(&mut rows, "handoffs");
-    assert_eq!(rows.iter().map(|t| t.uuid().as_u128()).collect::<Vec<_>>(), vec![3, 2, 1]);
+    assert_eq!(rows.iter().map(|t| t.uuid().as_u128()).collect::<Vec<_>>(), vec![2, 1, 3]);
+  }
+  #[test]
+  fn settled_slack_drafts_follow_unsettled_drafts_in_each_report() {
+    use task_hookrs::annotation::Annotation;
+    let slack = |id, settled, priority| {
+      let mut row = task(id, "", 1, settled);
+      row.set_priority(Some(priority));
+      let mut tags = vec!["draft".to_string()];
+      if settled {
+        tags.push("settled".to_string());
+      }
+      row.set_tags(Some(tags));
+      row.set_annotations::<_, Annotation>(Some(vec![Annotation::new(row.entry().clone(), "target: slack:C/top".into())]));
+      row
+    };
+    for report in ["handoffs", "handoffs-slack", "handoffs-area", "handoffs-kind", "handoffs-issue"] {
+      let mut rows = vec![slack(1, true, "H"), slack(2, false, "L")];
+      arrange(&mut rows, report);
+      assert_eq!(rows.iter().map(|t| t.uuid().as_u128()).collect::<Vec<_>>(), vec![2, 1], "{report}");
+    }
   }
   #[test]
   fn slack_board_filters_and_sorts_drafts() {
