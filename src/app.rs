@@ -316,6 +316,31 @@ pub enum Mode {
   Calendar,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportTab {
+  Tasks,
+  Projects,
+  Triage,
+}
+
+impl ReportTab {
+  fn from_report(report: &str) -> Self {
+    match report {
+      "myprojects" => Self::Projects,
+      "triage" => Self::Triage,
+      _ => Self::Tasks,
+    }
+  }
+
+  fn default_report(self) -> &'static str {
+    match self {
+      Self::Tasks => "next",
+      Self::Projects => "myprojects",
+      Self::Triage => "triage",
+    }
+  }
+}
+
 // Each tab keeps its own report cursor and filter. The shared action engine
 // operates only on the active tab; select_report invalidates older exports.
 #[derive(Clone)]
@@ -399,6 +424,8 @@ pub struct TaskwarriorTui {
   hidden_tasks: HashMap<Uuid, u64>,
   tasks_tab: Option<ReportView>,
   projects_tab: Option<ReportView>,
+  triage_tab: Option<ReportView>,
+  triage_tab_enabled: bool,
   project_options: crate::project_tree::ViewOptions,
   // Name of the active Projects report; R moves to the next configured one.
   project_report: String,
@@ -476,6 +503,12 @@ fn add_report_filter(task: &mut std::process::Command, report: &str, filter: &st
 }
 
 impl TaskwarriorTui {
+  fn has_triage_report(data: &str) -> bool {
+    data
+      .lines()
+      .any(|line| matches!(line.split_whitespace().next(), Some("report.triage.columns")))
+  }
+
   fn with_project_defaults(data: &str) -> String {
     let mut data = data.to_string();
     if !data.lines().any(|line| {
@@ -485,7 +518,7 @@ impl TaskwarriorTui {
       )
     }) {
       data.push_str(
-        "\nreport.myprojects.filter status:pending -WAITING ( +view or ( +work -gordon -piotr -private -backlog linear_issue_id.any: ) )\n",
+        "\nreport.myprojects.filter status:pending -WAITING -linear_triage ( +view or ( +work -gordon -piotr -private -backlog linear_issue_id.any: ) )\n",
       );
     }
     data
@@ -602,6 +635,8 @@ impl TaskwarriorTui {
       hidden_tasks: HashMap::new(),
       tasks_tab: None,
       projects_tab: None,
+      triage_tab: None,
+      triage_tab_enabled: Self::has_triage_report(&data),
       project_options: crate::project_tree::ViewOptions::default(),
       project_report: String::new(),
       project_input: Vec::new(),
@@ -1148,14 +1183,20 @@ impl TaskwarriorTui {
   }
 
   fn draw_tabs(&self, f: &mut Frame, layout: Rect) {
-    let titles: Vec<&str> = vec!["Tasks", "Projects", "Timesheet", "Calendar"];
+    let mut titles = vec!["Tasks", "Projects"];
+    if self.triage_tab_enabled {
+      titles.push("Linear Triage");
+    }
+    titles.extend(["Timesheet", "Calendar"]);
     let tab_names: Vec<_> = titles.into_iter().map(Line::from).collect();
+    let report_tab_count = 2 + usize::from(self.triage_tab_enabled);
     let selected_tab = match self.mode {
       Mode::Tasks(_) if self.report == "myprojects" => 1,
+      Mode::Tasks(_) if self.report == "triage" && self.triage_tab_enabled => 2,
       Mode::Tasks(_) => 0,
       Mode::Projects => 1,
-      Mode::Timesheet => 2,
-      Mode::Calendar => 3,
+      Mode::Timesheet => report_tab_count,
+      Mode::Calendar => report_tab_count + 1,
     };
     let navbar_block = Block::default().style(self.config.uda_style_navbar);
     let workspace = match &self.project_zoom {
@@ -2844,16 +2885,17 @@ impl TaskwarriorTui {
     }
   }
 
-  async fn open_report_tab(&mut self, projects: bool) -> Result<()> {
-    if projects == (self.report == "myprojects") {
+  async fn open_report_tab(&mut self, tab: ReportTab) -> Result<()> {
+    if tab == ReportTab::from_report(&self.report) {
       self.mode = Mode::Tasks(Action::Report);
       return self.update(false).await;
     }
-    let saved = if projects { self.projects_tab.clone() } else { self.tasks_tab.clone() };
-    let report = saved
-      .as_ref()
-      .map(|view| view.report.as_str())
-      .unwrap_or(if projects { "myprojects" } else { "next" });
+    let saved = match tab {
+      ReportTab::Tasks => self.tasks_tab.clone(),
+      ReportTab::Projects => self.projects_tab.clone(),
+      ReportTab::Triage => self.triage_tab.clone(),
+    };
+    let report = saved.as_ref().map(|view| view.report.as_str()).unwrap_or(tab.default_report());
     let data = Self::with_project_defaults(&Self::task_show_output(&self.task_exe)?);
     self.select_report(report, &data)?;
     self.mode = Mode::Tasks(Action::Report);
@@ -2863,7 +2905,7 @@ impl TaskwarriorTui {
       self.tab_marks_pending = Some(view.marked);
       self.task_report_info_show = view.show_info;
       self.project_filter_before = view.project_filter_before;
-    } else if projects {
+    } else if tab == ReportTab::Projects {
       self.task_report_info_show = false;
     }
     self.update(true).await
@@ -3152,13 +3194,16 @@ impl TaskwarriorTui {
   fn select_report(&mut self, report: &str, data: &str) -> Result<()> {
     let normalized = Self::with_project_defaults(data);
     let data = normalized.as_str();
-    if self.report != report {
-      if self.report == "myprojects" {
-        self.projects_tab = Some(self.report_view());
-      } else if report == "myprojects" {
-        self.tasks_tab = Some(self.report_view());
+    let previous_tab = ReportTab::from_report(&self.report);
+    if previous_tab != ReportTab::from_report(report) {
+      let view = Some(self.report_view());
+      match previous_tab {
+        ReportTab::Tasks => self.tasks_tab = view,
+        ReportTab::Projects => self.projects_tab = view,
+        ReportTab::Triage => self.triage_tab = view,
       }
     }
+    self.triage_tab_enabled = Self::has_triage_report(data);
     self.report = report.to_string();
     self.config.uda_legends = Config::get_uda_legends(data);
     self.config.uda_project_reports = Config::get_project_reports(data);
@@ -3529,7 +3574,7 @@ impl TaskwarriorTui {
       // These columns are for export validation; the Projects tab renders its
       // own structured columns without writing the user's taskrc.
       task.arg("rc.report.myprojects.columns=id,description");
-      format!("( {} ) or ( status:pending +piotr )", self.filter.trim())
+      format!("( {} ) or ( status:pending +piotr -linear_triage )", self.filter.trim())
     } else {
       self.filter.trim().to_string()
     };
@@ -4473,7 +4518,7 @@ impl TaskwarriorTui {
         self.handle_input_by_task_mode(input).await?;
       }
       Mode::Projects => {
-        self.open_report_tab(true).await?;
+        self.open_report_tab(ReportTab::Projects).await?;
       }
       Mode::Timesheet => {
         if input == self.keyconfig.quit || input == KeyCode::Ctrl('c') {
@@ -4481,7 +4526,12 @@ impl TaskwarriorTui {
         } else if input == self.keyconfig.next_tab {
           self.mode = Mode::Calendar;
         } else if input == self.keyconfig.previous_tab {
-          self.open_report_tab(true).await?;
+          let previous = if self.triage_tab_enabled {
+            ReportTab::Triage
+          } else {
+            ReportTab::Projects
+          };
+          self.open_report_tab(previous).await?;
         } else if input == KeyCode::Up || input == self.keyconfig.up {
           self.timesheet_scroll = self.timesheet_scroll.saturating_sub(1);
         } else if input == KeyCode::Down || input == self.keyconfig.down {
@@ -4501,7 +4551,7 @@ impl TaskwarriorTui {
           self.should_quit = true;
         } else if input == self.keyconfig.next_tab {
           if self.config.uda_change_focus_rotate {
-            self.open_report_tab(false).await?;
+            self.open_report_tab(ReportTab::Tasks).await?;
           }
         } else if input == self.keyconfig.previous_tab {
           self.mode = Mode::Timesheet;
@@ -4957,18 +5007,21 @@ impl TaskwarriorTui {
             self.reports.table_state.select(Some(active_pos));
             self.mode = Mode::Tasks(Action::ReportMenu);
           } else if input == self.keyconfig.previous_tab {
-            if self.report == "myprojects" {
-              self.open_report_tab(false).await?;
-            } else if self.config.uda_change_focus_rotate {
-              self.mode = Mode::Calendar;
+            match ReportTab::from_report(&self.report) {
+              ReportTab::Triage => self.open_report_tab(ReportTab::Projects).await?,
+              ReportTab::Projects => self.open_report_tab(ReportTab::Tasks).await?,
+              ReportTab::Tasks if self.config.uda_change_focus_rotate => self.mode = Mode::Calendar,
+              ReportTab::Tasks => {}
             }
           } else if input == self.keyconfig.next_tab {
-            if self.report == "myprojects" {
-              self.mode = Mode::Timesheet;
-              self.timesheet_dirty = true;
-              self.update(false).await?;
-            } else {
-              self.open_report_tab(true).await?;
+            match ReportTab::from_report(&self.report) {
+              ReportTab::Tasks => self.open_report_tab(ReportTab::Projects).await?,
+              ReportTab::Projects if self.triage_tab_enabled => self.open_report_tab(ReportTab::Triage).await?,
+              ReportTab::Projects | ReportTab::Triage => {
+                self.mode = Mode::Timesheet;
+                self.timesheet_dirty = true;
+                self.update(false).await?;
+              }
             }
           }
         }
@@ -7569,6 +7622,42 @@ mod tests {
     assert!(write.cmd.get_args().any(|a| a == expected[0].to_string().as_str()));
   }
 
+  #[tokio::test]
+  async fn test_linear_triage_view_cycle() {
+    let taskrc = std::env::var("TASKRC").unwrap();
+    let original = std::fs::read(&taskrc).unwrap();
+    let mut configured = original.clone();
+    configured.extend_from_slice(
+      b"\nreport.triage.columns=id,description\nreport.triage.filter=status:pending +linear_triage\nuda.taskwarrior-tui.report.triage.context=none\n",
+    );
+    std::fs::write(&taskrc, configured).unwrap();
+    let result: Result<Vec<(Mode, String)>> = async {
+      let mut app = TaskwarriorTui::new("next", false).await?;
+      let next = app.keyconfig.next_tab;
+      let previous = app.keyconfig.previous_tab;
+      let mut views = Vec::new();
+      for key in [next, next, next, previous, previous, previous] {
+        app.handle_input(key).await?;
+        views.push((app.mode.clone(), app.report.clone()));
+      }
+      Ok(views)
+    }
+    .await;
+    std::fs::write(&taskrc, original).unwrap();
+    let report = Mode::Tasks(Action::Report);
+    assert_eq!(
+      result.unwrap(),
+      [
+        (report.clone(), "myprojects".into()),
+        (report.clone(), "triage".into()),
+        (Mode::Timesheet, "triage".into()),
+        (report.clone(), "triage".into()),
+        (report.clone(), "myprojects".into()),
+        (report, "next".into()),
+      ]
+    );
+  }
+
   async fn test_project_tab_restores_task_report() {
     let startup = TaskwarriorTui::new("myprojects", false).await.unwrap();
     assert!(startup.error.is_none(), "unconfigured Projects startup failed: {:?}", startup.error);
@@ -8260,11 +8349,13 @@ mod tests {
   async fn test_project_report_preserves_configured_filter() {
     let mut app = TaskwarriorTui::new("next", false).await.unwrap();
     app.report = "myprojects".into();
-    let filter = "status:pending -WAITING ( +view or ( +work -gordon -piotr -private -backlog linear_issue_id.any: ) )";
+    let filter = "status:pending -WAITING -linear_triage ( +view or ( +work -gordon -piotr -private -backlog linear_issue_id.any: ) )";
     app.filter.update(filter, filter.len(), &mut app.changes);
     let command = app.export_command();
     let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
-    assert!(args.contains(&format!("rc.report.myprojects.filter=( {filter} ) or ( status:pending +piotr )")));
+    assert!(args.contains(&format!(
+      "rc.report.myprojects.filter=( {filter} ) or ( status:pending +piotr -linear_triage )"
+    )));
     assert_eq!(args.iter().filter(|arg| arg.starts_with("rc.report.myprojects.filter=")).count(), 1);
   }
 
