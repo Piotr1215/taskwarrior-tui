@@ -11,6 +11,7 @@ pub struct KeyConfig {
   pub quit: KeyCode,
   pub refresh: KeyCode,
   pub gordon: KeyCode,
+  pub answer: KeyCode,
   pub sync_issue: KeyCode,
   pub go_to_bottom: KeyCode,
   pub go_to_top: KeyCode,
@@ -63,6 +64,7 @@ impl Default for KeyConfig {
       quit: KeyCode::Char('q'),
       refresh: KeyCode::Ctrl('r'),
       gordon: KeyCode::Ctrl('g'),
+      answer: KeyCode::Ctrl('a'),
       sync_issue: KeyCode::Char('S'),
       go_to_bottom: KeyCode::Char('G'),
       go_to_top: KeyCode::Char('g'),
@@ -122,6 +124,7 @@ impl KeyConfig {
     let quit = Self::get_config("uda.taskwarrior-tui.keyconfig.quit", data);
     let refresh = Self::get_config("uda.taskwarrior-tui.keyconfig.refresh", data);
     let gordon = Self::get_config("uda.taskwarrior-tui.keyconfig.gordon", data);
+    let answer = Self::get_config("uda.taskwarrior-tui.keyconfig.answer", data);
     let sync_issue = Self::get_config("uda.taskwarrior-tui.keyconfig.sync-issue", data);
     let go_to_bottom = Self::get_config("uda.taskwarrior-tui.keyconfig.go-to-bottom", data);
     let go_to_top = Self::get_config("uda.taskwarrior-tui.keyconfig.go-to-top", data);
@@ -165,6 +168,7 @@ impl KeyConfig {
     self.quit = quit.unwrap_or(self.quit);
     self.refresh = refresh.unwrap_or(self.refresh);
     self.gordon = gordon.unwrap_or(self.gordon);
+    self.answer = answer.unwrap_or(self.answer);
     self.sync_issue = sync_issue.unwrap_or(self.sync_issue);
     self.go_to_bottom = go_to_bottom.unwrap_or(self.go_to_bottom);
     self.go_to_top = go_to_top.unwrap_or(self.go_to_top);
@@ -213,6 +217,7 @@ impl KeyConfig {
       &self.quit,
       &self.refresh,
       &self.gordon,
+      &self.answer,
       &self.sync_issue,
       &self.go_to_bottom,
       &self.go_to_top,
@@ -244,7 +249,7 @@ impl KeyConfig {
       &self.next_tab,
       &self.previous_tab,
     ];
-    if elements.iter().filter(|key| ***key == self.sync_issue).count() != 1 {
+    if elements.iter().filter(|key| ***key == self.answer).count() != 1 || elements.iter().filter(|key| ***key == self.sync_issue).count() != 1 {
       return Err(anyhow!("Duplicate keys found in key config"));
     }
     let l = elements.len();
@@ -328,5 +333,19 @@ mod tests {
       KeyConfig::new("uda.taskwarrior-tui.keyconfig.gordon Q\n").unwrap().gordon,
       KeyCode::Char('Q')
     );
+  }
+
+  #[test]
+  fn answer_key_defaults_to_ctrl_a_and_accepts_custom_character() {
+    assert_eq!(KeyConfig::new("").unwrap().answer, KeyCode::Ctrl('a'));
+    assert_eq!(
+      KeyConfig::new("uda.taskwarrior-tui.keyconfig.answer Q\n").unwrap().answer,
+      KeyCode::Char('Q')
+    );
+  }
+
+  #[test]
+  fn answer_key_rejects_gordon_key() {
+    assert!(KeyConfig::new("uda.taskwarrior-tui.keyconfig.answer Ctrl+g\n").is_err());
   }
 }
