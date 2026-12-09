@@ -23,6 +23,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 import urllib.request
 import uuid
 from pathlib import Path
@@ -40,6 +41,8 @@ DEFAULT_USERS = [
 ]
 ISSUE_FIELDS = '''id identifier title url description priorityLabel createdAt creator { name }
   state { id name } assignee { id name } team { id key name } project { name } labels { nodes { name } }'''
+# Seconds between readbacks of a confirmed write, about 7.5 seconds in all.
+READBACK_DELAYS = (0.5, 1, 2, 4)
 
 # The TUI embeds this script with python -c, so the detached process receives
 # its program explicitly rather than relying on a source file on disk.
@@ -277,17 +280,39 @@ def todo_state(team_id):
     return team_state(team_id, 'Todo', 'unstarted')
 
 
+def mismatch(issue, state, extra):
+    """How the issue differs from the requested state and assignee, or '' when it matches."""
+    problems = []
+    current = issue.get('state') or {}
+    if current.get('id') != state['id']:
+        problems.append(f"state is {current.get('name') or 'unknown'}, not {state.get('name') or state['id']}")
+    assignee = issue.get('assignee') or {}
+    if 'assigneeId' in extra and assignee.get('id') != extra['assigneeId']:
+        problems.append(f"assignee is {assignee['name']}" if assignee.get('name') else 'issue is unassigned')
+    return '; '.join(problems)
+
+
 def update(issue, state, extra=None):
-    """Set the state (and any extra fields) and return the issue as Linear reads it back."""
-    result = graphql('''mutation($id:String!,$input:IssueUpdateInput!) { issueUpdate(id:$id,input:$input) { success } }''', {'id': issue['id'], 'input': {'stateId': state['id'], **(extra or {})}})
+    """Set the state (and any extra fields) and return the issue once Linear reads the change back.
+
+    A read straight after a confirmed write can still return the old state, so
+    the readback retries for a few seconds before it reports a mismatch.
+    """
+    extra = extra or {}
+    result = graphql('''mutation($id:String!,$input:IssueUpdateInput!) { issueUpdate(id:$id,input:$input) { success } }''', {'id': issue['id'], 'input': {'stateId': state['id'], **extra}})
     if not result['issueUpdate']['success']:
         raise RuntimeError('Linear did not confirm the update')
-    actual = issue_details(issue['id'])
-    extra = extra or {}
-    wrong_assignee = 'assigneeId' in extra and (actual.get('assignee') or {}).get('id') != extra['assigneeId']
-    if actual['state']['id'] != state['id'] or wrong_assignee:
-        raise RuntimeError('Linear readback did not match the requested change')
-    return actual
+    for attempt, delay in enumerate(READBACK_DELAYS + (None,)):
+        actual = issue_details(issue['id'])
+        problem = mismatch(actual, state, extra)
+        if not problem:
+            return actual
+        if delay is None:
+            name = issue.get('identifier') or issue['id']
+            raise RuntimeError(f'Linear readback did not match the requested change to {name}: {problem}')
+        if attempt == 0:
+            print('Waiting for Linear to show the change...', flush=True)
+        time.sleep(delay)
 
 
 def accept(identifier):
