@@ -2947,6 +2947,10 @@ impl TaskwarriorTui {
         if projects {
           items.extend([("^O zoom".to_string(), false), ("O collapse".to_string(), false)]);
         }
+        if self.report == "triage" {
+          items.push((format!("{} assign", key(self.keyconfig.shortcut7)), true));
+          items.push((format!("{} details", key(self.keyconfig.zoom)), true));
+        }
         items.push((format!("{} filter", key(self.keyconfig.filter)), false));
         let handoff =
           crate::handoff_board::is_handoffs(&self.report) || (projects && self.task_current().is_some_and(|task| has_tag(&task, "piotr")));
@@ -3906,6 +3910,30 @@ impl TaskwarriorTui {
     self.sync_status = Some((self.job_seq + 1, issue, None));
     self.queue_write(TaskWrite::new("Sync issue", true, Select::Nothing, (command, None)), &[]);
     Ok(())
+  }
+
+  async fn linear_triage(&mut self, action: &str) -> Result<(), String> {
+    let task = self.task_current().ok_or_else(|| "Select a Linear issue first.".to_string())?;
+    let issue = match task.uda().get("linear_issue_id") {
+      Some(UDAValue::Str(value)) if !value.trim().is_empty() => value.trim().to_owned(),
+      _ => return Err("Selected task has no linked Linear issue.".into()),
+    };
+    self.wait_for_writes();
+    self.pause_tui().await.map_err(|e| e.to_string())?;
+    let status = std::process::Command::new("python3")
+      .arg("-c")
+      .arg(include_str!("../scripts/linear_triage.py"))
+      .arg(action)
+      .arg(issue)
+      .arg(task.uuid().to_string())
+      .arg(&self.config.uda_sync_issue_command)
+      .status();
+    self.resume_tui().await.map_err(|e| e.to_string())?;
+    match status {
+      Ok(status) if status.success() => Ok(()),
+      Ok(status) => Err(format!("Linear Triage failed ({status}).")),
+      Err(error) => Err(format!("Could not start Linear Triage: {error}")),
+    }
   }
 
   fn task_send_gordon(&mut self) -> Result<(), String> {
@@ -4935,7 +4963,12 @@ impl TaskwarriorTui {
               }
             }
           } else if input == self.keyconfig.shortcut7 {
-            match self.task_shortcut(7).await {
+            let result = if self.report == "triage" {
+              self.linear_triage("assign").await
+            } else {
+              self.task_shortcut(7).await
+            };
+            match result {
               Ok(_) => self.update(true).await?,
               Err(e) => {
                 self.update(true).await?;
@@ -4969,6 +5002,11 @@ impl TaskwarriorTui {
                 self.error = Some(e);
                 self.mode = Mode::Tasks(Action::Error);
               }
+            }
+          } else if self.report == "triage" && (input == self.keyconfig.zoom || input == KeyCode::Char('Z')) {
+            if let Err(error) = self.linear_triage("details").await {
+              self.error = Some(error);
+              self.mode = Mode::Tasks(Action::Error);
             }
           } else if input == self.keyconfig.zoom {
             self.task_report_info_show = !self.task_report_info_show;
