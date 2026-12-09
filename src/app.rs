@@ -323,8 +323,10 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 
 // A report may relabel its description column, as `Desc`, so the column name
 // decides too. The context and report menus have no columns and match on label.
+// The column that takes the room the others leave. A report can relabel any
+// column Title, such as the Linear Triage view's full linear_title.
 fn is_description_column(header: &str, column: Option<&String>) -> bool {
-  header == "Description" || header == "Definition" || column.is_some_and(|c| c.split('.').next() == Some("description"))
+  matches!(header, "Description" | "Definition" | "Title") || column.is_some_and(|c| c.split('.').next() == Some("description"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6419,6 +6421,20 @@ mod tests {
     let widths = TaskwarriorTui::calculate_widths(&config, &tasks, &headers, &[], 40);
 
     assert_eq!(widths, vec![6, 24, 6]);
+  }
+
+  #[test]
+  fn test_calculate_widths_gives_a_title_column_the_room() {
+    let config = width_test_config(&["uda.taskwarrior-tui.task-report.column-max-width.linear_requester 16"]);
+    let headers = ["ID", "Linear", "From", "Title"].map(String::from);
+    let columns = ["id", "linear_issue_id", "linear_requester", "linear_title"].map(String::from);
+    let tasks = vec![vec!["1".into(), "ENGAI-1".into(), "Robin Afflerbach".into(), "short".into()]];
+
+    let widths = TaskwarriorTui::calculate_widths(&config, &tasks, &headers, &columns, 60);
+
+    // The title takes what the other columns leave, not its own short width.
+    assert_eq!(widths[..3], [4, 7, 16]);
+    assert_eq!(widths.iter().sum::<usize>(), 60 - 4 - 1);
   }
 
   #[tokio::test]
