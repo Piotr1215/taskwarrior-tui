@@ -195,6 +195,25 @@ enum Step {
   SyncTimeout,
 }
 
+// What a key does in the Linear Triage view.
+#[derive(Debug, PartialEq, Eq)]
+enum TriageKey {
+  // Runs scripts/linear_triage.py with this action.
+  Linear(&'static str),
+  // The key's usual handler.
+  Usual,
+  // Nothing: the action does not fit an issue in triage.
+  Inert,
+}
+
+// Legend keys that keep their usual shortcut in the Linear Triage view.
+const TRIAGE_LEGEND_KEYS: [&str; 3] = ["1", "4", "9"];
+
+// A footer token naming one of the numbered shortcuts 0 to 9.
+fn numbered(token: &str) -> bool {
+  token.len() == 1 && token.starts_with(|c: char| c.is_ascii_digit())
+}
+
 // Closing the terminal sends SIGHUP to the TUI's process group, which would
 // drop writes still queued. The TUI catches it, and SIGTERM, to run them
 // before it exits; queue_write starts each write in its own process group so
@@ -2930,26 +2949,33 @@ impl TaskwarriorTui {
           }
           None => format!("{} sync", key(self.keyconfig.sync_issue)),
         };
-        let mut items = vec![
-          (
-            if projects {
-              format!("R report: {}", self.project_report)
-            } else {
-              format!("{} report: {}", key(self.keyconfig.report_menu), self.report)
-            },
-            self.sync_status.is_none(),
-          ),
-          (format!("{} act", key(self.keyconfig.start_stop)), self.sync_status.is_none()),
-          ("b brief".to_string(), false),
-          (sync, self.sync_status.is_some()),
-          (format!("{} {}", key(self.keyconfig.done), if projects { "ack" } else { "done" }), false),
-        ];
+        let triage = self.report == "triage";
+        let mut items = vec![(
+          if projects {
+            format!("R report: {}", self.project_report)
+          } else {
+            format!("{} report: {}", key(self.keyconfig.report_menu), self.report)
+          },
+          self.sync_status.is_none(),
+        )];
+        if triage {
+          items.push((sync, self.sync_status.is_some()));
+          items.extend([
+            (format!("{} accept", key(self.keyconfig.shortcut3)), true),
+            (format!("{} decline", key(self.keyconfig.shortcut5)), true),
+            (format!("{} assign", key(self.keyconfig.shortcut7)), true),
+            (format!("{} details", key(self.keyconfig.zoom)), true),
+          ]);
+        } else {
+          items.extend([
+            (format!("{} act", key(self.keyconfig.start_stop)), self.sync_status.is_none()),
+            ("b brief".to_string(), false),
+            (sync, self.sync_status.is_some()),
+            (format!("{} {}", key(self.keyconfig.done), if projects { "ack" } else { "done" }), false),
+          ]);
+        }
         if projects {
           items.extend([("^O zoom".to_string(), false), ("O collapse".to_string(), false)]);
-        }
-        if self.report == "triage" {
-          items.push((format!("{} assign", key(self.keyconfig.shortcut7)), true));
-          items.push((format!("{} details", key(self.keyconfig.zoom)), true));
         }
         items.push((format!("{} filter", key(self.keyconfig.filter)), false));
         let handoff =
@@ -2976,6 +3002,10 @@ impl TaskwarriorTui {
         {
           let Some(token) = item.split_whitespace().next() else { continue };
           if projects && !token.starts_with(|c: char| c.is_ascii_digit()) {
+            continue;
+          }
+          // Keys that do nothing in Triage stay out of its footer.
+          if triage && (token == "b" || (numbered(token) && !TRIAGE_LEGEND_KEYS.contains(&token))) {
             continue;
           }
           let used = items
@@ -3011,6 +3041,14 @@ impl TaskwarriorTui {
         items
       }
     };
+    // Numbered shortcuts sit together in key order, where the first one was.
+    let token = |label: &str| label.split_whitespace().next().unwrap_or_default().to_string();
+    if let Some(start) = items.iter().position(|(label, _)| numbered(&token(label))) {
+      let (mut keys, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|(label, _)| numbered(&token(label)));
+      keys.sort_by_key(|(label, _)| token(label));
+      items = rest;
+      items.splice(start..start, keys);
+    }
     let width = usize::from(width);
     while items.iter().map(|(item, _)| item.width()).sum::<usize>() + 2 * items.len().saturating_sub(1) > width {
       if let Some(index) = items.iter().rposition(|(_, required)| !required) {
@@ -3943,7 +3981,7 @@ impl TaskwarriorTui {
   fn linear_triage_command(&self, action: &str, issue: &str, task: &Task, outcome: &std::path::Path) -> std::process::Command {
     let mut command = std::process::Command::new("python3");
     command.arg("-c").arg(include_str!("../scripts/linear_triage.py")).arg(action).arg(issue);
-    if action == "assign" {
+    if action != "details" {
       command.arg(outcome).arg(task.description());
     }
     command
@@ -4644,7 +4682,54 @@ impl TaskwarriorTui {
     Ok(())
   }
 
+  // The Linear Triage view keeps only the keys that fit an issue nobody has
+  // accepted yet. It owns accept, decline, assign and details; open, spawn and
+  // later keep their usual shortcuts; the rest do nothing there.
+  fn triage_key(&self, input: KeyCode) -> TriageKey {
+    let keys = &self.keyconfig;
+    if self.report != "triage" {
+      TriageKey::Usual
+    } else if input == keys.shortcut3 {
+      TriageKey::Linear("accept")
+    } else if input == keys.shortcut5 {
+      TriageKey::Linear("decline")
+    } else if input == keys.shortcut7 {
+      TriageKey::Linear("assign")
+    } else if input == keys.zoom || input == KeyCode::Char('Z') {
+      TriageKey::Linear("details")
+    } else if [
+      keys.shortcut0,
+      keys.shortcut2,
+      keys.shortcut6,
+      keys.shortcut8,
+      keys.start_stop,
+      keys.done,
+      KeyCode::Char('b'),
+    ]
+    .contains(&input)
+    {
+      TriageKey::Inert
+    } else {
+      TriageKey::Usual
+    }
+  }
+
   async fn handle_input_by_task_mode(&mut self, input: KeyCode) -> Result<()> {
+    if matches!(self.mode, Mode::Tasks(Action::Report)) {
+      match self.triage_key(input) {
+        TriageKey::Usual => {}
+        TriageKey::Inert => return Ok(()),
+        TriageKey::Linear(action) => {
+          let result = self.linear_triage(action).await;
+          self.update(true).await?;
+          if let Err(error) = result {
+            self.error = Some(error);
+            self.mode = Mode::Tasks(Action::Error);
+          }
+          return Ok(());
+        }
+      }
+    }
     if let Mode::Tasks(task_mode) = &self.mode {
       match task_mode {
         Action::Report => {
@@ -4985,12 +5070,7 @@ impl TaskwarriorTui {
               }
             }
           } else if input == self.keyconfig.shortcut7 {
-            let result = if self.report == "triage" {
-              self.linear_triage("assign").await
-            } else {
-              self.task_shortcut(7).await
-            };
-            match result {
+            match self.task_shortcut(7).await {
               Ok(_) => self.update(true).await?,
               Err(e) => {
                 self.update(true).await?;
@@ -5024,11 +5104,6 @@ impl TaskwarriorTui {
                 self.error = Some(e);
                 self.mode = Mode::Tasks(Action::Error);
               }
-            }
-          } else if self.report == "triage" && (input == self.keyconfig.zoom || input == KeyCode::Char('Z')) {
-            if let Err(error) = self.linear_triage("details").await {
-              self.error = Some(error);
-              self.mode = Mode::Tasks(Action::Error);
             }
           } else if input == self.keyconfig.zoom {
             self.task_report_info_show = !self.task_report_info_show;
@@ -6661,6 +6736,7 @@ mod tests {
     test_handoff_key_preserves_configured_action().await;
     test_sync_issue_background().await;
     test_triage_assign_syncs_with_outcome().await;
+    test_triage_keys_and_footer().await;
     test_sync_confirmation_expires().await;
     test_handoff_start_stop_dispatch().await;
     test_started_agent_handoff_s_stops().await;
@@ -7412,6 +7488,12 @@ mod tests {
       args(app.linear_triage_command("details", "ENG-1", &task, outcome))[2..],
       ["details", "ENG-1"]
     );
+    for action in ["accept", "decline"] {
+      assert_eq!(
+        args(app.linear_triage_command(action, "ENG-1", &task, outcome))[2..],
+        [action, "ENG-1", "/tmp/outcome.txt", task.description()]
+      );
+    }
 
     // Cancelled or failed: no outcome line, no sync.
     for label in [None, Some(" \n".to_string())] {
@@ -7438,6 +7520,73 @@ mod tests {
       .unwrap_or_default();
     assert!(footer.contains("[Syncing ENG-1 → Dmytro, draft queued…]"), "{footer}");
     assert!(footer.contains("7 assign") && footer.contains("z details"), "{footer}");
+  }
+
+  async fn test_triage_keys_and_footer() {
+    let mut app = TaskwarriorTui::new("next", false).await.unwrap();
+    let (jobs, queue) = std::sync::mpsc::channel();
+    let (_sender, results) = tokio::sync::mpsc::unbounded_channel();
+    app.worker = Some(Worker { jobs, results });
+    app.keyconfig = KeyConfig::default();
+    app.config.uda_legends.insert(
+      "default".into(),
+      "0 jump  1 open  2 reply  3 sync  4 spawn  5 claude  6 codex  7 backlog  8 issue  9 later  b brief  r reports  ^R refresh  ^P project  ^G gordon".into(),
+    );
+    app.config.uda_sync_issue_command = "~/sync --task".into();
+
+    // Outside Triage every key keeps its usual handler.
+    assert_eq!(app.triage_key(KeyCode::Char('7')), TriageKey::Usual);
+    app.report = "triage".into();
+    for (key, action) in [('3', "accept"), ('5', "decline"), ('7', "assign"), ('z', "details"), ('Z', "details")] {
+      assert_eq!(app.triage_key(KeyCode::Char(key)), TriageKey::Linear(action), "{key}");
+    }
+    for key in ['0', '2', '6', '8', 's', 'd', 'b'] {
+      assert_eq!(app.triage_key(KeyCode::Char(key)), TriageKey::Inert, "{key}");
+    }
+    for key in ['1', '4', '9', 'j', '/'] {
+      assert_eq!(app.triage_key(KeyCode::Char(key)), TriageKey::Usual, "{key}");
+    }
+
+    // An inert key starts nothing and raises no error.
+    app.mode = Mode::Tasks(Action::Report);
+    for key in ['0', '2', '6', '8', 'd', 'b'] {
+      app.handle_input(KeyCode::Char(key)).await.unwrap();
+      assert!(queue.try_recv().is_err(), "{key} queued a job");
+      assert_eq!(app.mode, Mode::Tasks(Action::Report), "{key}");
+      assert!(app.error.is_none(), "{key}: {:?}", app.error);
+    }
+
+    let footer = app.shortcut_legend(400);
+    assert!(
+      footer.contains("r report: triage  S sync  1 open  3 accept  4 spawn  5 decline  7 assign  9 later  z details  / filter"),
+      "{footer}"
+    );
+    for absent in [
+      "s act",
+      "b brief",
+      "d done",
+      "0 jump",
+      "2 reply",
+      "3 sync",
+      "5 claude",
+      "6 codex",
+      "7 backlog",
+      "8 issue",
+    ] {
+      assert!(!footer.contains(absent), "{absent} in {footer}");
+    }
+    // A narrow footer keeps the triage actions.
+    let narrow = app.shortcut_legend(70);
+    assert!(narrow.contains("3 accept  5 decline  7 assign  z details"), "{narrow}");
+
+    // Other views keep their legend, still in key order.
+    app.report = "next".into();
+    let footer = app.shortcut_legend(400);
+    assert!(footer.contains("s act") && footer.contains("d done"), "{footer}");
+    assert!(
+      footer.contains("0 jump  1 open  2 reply  3 sync  4 spawn  5 claude  6 codex  7 backlog  8 issue  9 later"),
+      "{footer}"
+    );
   }
 
   async fn test_sync_issue_background() {
