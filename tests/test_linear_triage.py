@@ -70,10 +70,11 @@ class AssignTest(unittest.TestCase):
     before = {'id': 'i', 'team': {'id': 't'}}
 
     def run_assign(self, user, draft, after=None, queue=None):
-        after = after or {'id': 'i', 'identifier': 'ENG-1', 'state': {'id': 's'}, 'assignee': {'id': user['id']}}
-        with patch.object(triage, 'issue_details', side_effect=[self.before, after]), \
-                patch.object(triage, 'todo_state', return_value={'id': 's'}), \
+        after = after or [{'id': 'i', 'identifier': 'ENG-1', 'state': {'id': 's'}, 'assignee': {'id': user['id']}}]
+        with patch.object(triage, 'issue_details', side_effect=[self.before, *after]), \
+                patch.object(triage, 'todo_state', return_value={'id': 's', 'name': 'Todo'}), \
                 patch.object(triage, 'graphql', return_value={'issueUpdate': {'success': True}}) as api, \
+                patch.object(triage.time, 'sleep'), \
                 patch.object(triage, 'queue_draft', **(queue or {'return_value': '/tmp/job.log'})) as queued:
             result = triage.assign('ENG-1', user, draft)
         return result, api, queued
@@ -93,9 +94,20 @@ class AssignTest(unittest.TestCase):
         queued.assert_not_called()
 
     def test_readback_mismatch_raises_before_draft(self):
-        wrong = {'id': 'i', 'state': {'id': 'other'}, 'assignee': {'id': 'b'}}
-        with self.assertRaisesRegex(RuntimeError, 'readback'):
-            self.run_assign(PEOPLE[1], True, after=wrong)
+        wrong = {'id': 'i', 'state': {'id': 's', 'name': 'Todo'}, 'assignee': {'id': 'a', 'name': 'Alice'}}
+        with patch.object(triage, 'queue_draft') as queued:
+            with self.assertRaisesRegex(RuntimeError, 'readback did not match .*: assignee is Alice'):
+                self.run_assign(PEOPLE[1], True, after=[wrong] * (len(triage.READBACK_DELAYS) + 1))
+        queued.assert_not_called()
+
+    def test_stale_readback_is_read_again(self):
+        stale = {'id': 'i', 'state': {'id': 'triage', 'name': 'Triage'}, 'assignee': None}
+        fresh = {'id': 'i', 'identifier': 'ENG-1', 'state': {'id': 's'}, 'assignee': {'id': 'b'}}
+        (issue, note, _), api, queued = self.run_assign(PEOPLE[1], True, after=[stale, stale, fresh])
+        self.assertIs(issue, fresh)
+        self.assertEqual(note, 'draft queued')
+        api.assert_called_once()
+        queued.assert_called_once_with(fresh, PEOPLE[1])
 
     def test_draft_queued_only_for_others(self):
         (_, note, warnings), _, queued = self.run_assign(PEOPLE[1], True)
@@ -134,13 +146,17 @@ class StateTest(unittest.TestCase):
 class AcceptDeclineTest(unittest.TestCase):
     before = {'id': 'i', 'team': {'id': 't'}}
 
-    def run_action(self, call, state, after_state=None, comment=None):
-        after = {'id': 'i', 'identifier': 'ENG-1', 'state': {'id': after_state or state['id'], 'name': state['name']}, 'assignee': {'id': 'x'}}
+    def run_action(self, call, state, readbacks=None, comment=None):
+        after = {'id': 'i', 'identifier': 'ENG-1', 'state': {'id': state['id'], 'name': state['name']}, 'assignee': {'id': 'x'}}
         replies = [{'issueUpdate': {'success': True}}, comment or {'commentCreate': {'success': True}}]
-        with patch.object(triage, 'issue_details', side_effect=[self.before, after]), \
+        with patch.object(triage, 'issue_details', side_effect=[self.before, *(readbacks or [after])]), \
                 patch.object(triage, 'team_state', return_value=state) as lookup, \
-                patch.object(triage, 'graphql', side_effect=replies) as api:
-            result = call()
+                patch.object(triage, 'graphql', side_effect=replies) as api, \
+                patch.object(triage.time, 'sleep') as slept:
+            try:
+                result = call()
+            finally:
+                self.slept = [entry.args[0] for entry in slept.call_args_list]
         return result, lookup, api
 
     def test_accept_moves_to_backlog_keeping_assignee(self):
@@ -149,9 +165,24 @@ class AcceptDeclineTest(unittest.TestCase):
         self.assertEqual(api.call_args.args[1], {'id': 'i', 'input': {'stateId': 'b'}})
         self.assertEqual(issue['state']['name'], 'Backlog')
 
-    def test_accept_readback_mismatch_raises(self):
-        with self.assertRaisesRegex(RuntimeError, 'readback'):
-            self.run_action(lambda: triage.accept('ENG-1'), {'id': 'b', 'name': 'Backlog'}, after_state='triage')
+    def test_accept_readback_mismatch_raises_after_every_retry(self):
+        stale = {'id': 'i', 'identifier': 'ENG-1', 'state': {'id': 'triage', 'name': 'Triage'}}
+        before = dict(self.before, identifier='ENG-1')
+        with patch.object(self, 'before', before), \
+                self.assertRaisesRegex(RuntimeError, 'readback did not match the requested change to ENG-1: state is Triage, not Backlog'):
+            self.run_action(lambda: triage.accept('ENG-1'), {'id': 'b', 'name': 'Backlog'},
+                            readbacks=[stale] * (len(triage.READBACK_DELAYS) + 1))
+        self.assertEqual(self.slept, list(triage.READBACK_DELAYS))
+
+    def test_accept_waits_out_a_stale_readback(self):
+        # DEVOPS-2157, 9 Dec 2026: Linear recorded Triage to Backlog, but the read
+        # straight after the write still showed Triage.
+        stale = {'id': 'i', 'identifier': 'ENG-1', 'state': {'id': 'triage', 'name': 'Triage'}}
+        fresh = {'id': 'i', 'identifier': 'ENG-1', 'state': {'id': 'b', 'name': 'Backlog'}}
+        (issue, _, api) = self.run_action(lambda: triage.accept('ENG-1'), {'id': 'b', 'name': 'Backlog'}, readbacks=[stale, fresh])
+        self.assertIs(issue, fresh)
+        self.assertEqual(self.slept, [triage.READBACK_DELAYS[0]])
+        self.assertEqual(api.call_count, 1)
 
     def test_decline_cancels_then_comments(self):
         (issue, warnings), lookup, api = self.run_action(lambda: triage.decline('ENG-1', 'duplicate of ENG-2'), {'id': 'c', 'name': 'Canceled'})
