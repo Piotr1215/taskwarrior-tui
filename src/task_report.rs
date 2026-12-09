@@ -1,4 +1,4 @@
-use std::{error::Error, process::Command};
+use std::{collections::HashSet, error::Error, process::Command};
 
 use anyhow::Result;
 use chrono::{Datelike, Local, NaiveDateTime};
@@ -117,6 +117,8 @@ pub struct TaskReportTable {
   pub description_width: usize,
   pub date_time_vague_precise: bool,
   pub date_format: String,
+  // UDAs whose `uda.<name>.type` is date: their cells show an age, like `entry.age`.
+  pub date_udas: HashSet<String>,
 }
 
 impl TaskReportTable {
@@ -165,6 +167,7 @@ impl TaskReportTable {
       description_width: 100,
       date_time_vague_precise: false,
       date_format: "%Y-%m-%d".to_string(),
+      date_udas: date_udas(data),
     };
     task_report_table.export_headers(Some(data), report, task_exe)?;
     Ok(task_report_table)
@@ -507,6 +510,10 @@ impl TaskReportTable {
           return "".to_string();
         }
         match v.unwrap() {
+          UDAValue::Str(v) if self.date_udas.contains(s) => match NaiveDateTime::parse_from_str(v, "%Y%m%dT%H%M%SZ") {
+            Ok(date) => vague_format_date_time(date, Local::now().naive_utc(), self.date_time_vague_precise),
+            Err(_) => v.to_string(),
+          },
           UDAValue::Str(s) => s.to_string(),
           UDAValue::F64(f) => f.to_string(),
           UDAValue::U64(u) => u.to_string(),
@@ -516,6 +523,18 @@ impl TaskReportTable {
 
     utils::display_control_chars(&value)
   }
+}
+
+// Names of the UDAs `task show` declares with `uda.<name>.type date`.
+fn date_udas(data: &str) -> HashSet<String> {
+  data
+    .lines()
+    .filter_map(|line| {
+      let (name, value) = line.split_once(char::is_whitespace)?;
+      let uda = name.strip_prefix("uda.")?.strip_suffix(".type")?;
+      (value.trim() == "date").then(|| uda.to_string())
+    })
+    .collect()
 }
 
 fn show_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
@@ -534,5 +553,47 @@ mod show_value_tests {
       assert_eq!(show_value(&key, &key), None);
       assert_eq!(show_value(&format!("{key} value"), &key), Some("value"));
     }
+  }
+}
+
+#[cfg(test)]
+mod date_uda_tests {
+  use chrono::{Duration, NaiveDate};
+  use task_hookrs::{date::Date, task::TaskBuilder};
+  use uuid::Uuid;
+
+  use super::*;
+
+  #[test]
+  fn date_udas_render_as_an_age() {
+    let data = "uda.new_activity.type                 date\nuda.linear_title.type string\nuda.reviewed.type date\nreport.triage.columns id\n";
+    let table = TaskReportTable {
+      labels: vec![],
+      columns: vec![],
+      tasks: vec![],
+      virtual_tags: vec![],
+      description_width: 100,
+      date_time_vague_precise: false,
+      date_format: "%Y-%m-%d".into(),
+      date_udas: date_udas(data),
+    };
+    assert_eq!(table.date_udas, HashSet::from(["new_activity".to_string(), "reviewed".to_string()]));
+
+    let mut task = TaskBuilder::default()
+      .uuid(Uuid::from_u128(1))
+      .description("t")
+      .entry(Date::from(NaiveDate::from_ymd_opt(2020, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap()))
+      .build()
+      .unwrap();
+    let three_days_ago = (Local::now().naive_utc() - Duration::days(3)).format("%Y%m%dT%H%M%SZ").to_string();
+    task.uda_mut().insert("new_activity".into(), UDAValue::Str(three_days_ago));
+    // A string UDA keeps its text even when it looks like a date.
+    task.uda_mut().insert("linear_title".into(), UDAValue::Str("20200101T000000Z".into()));
+    task.uda_mut().insert("reviewed".into(), UDAValue::Str("not a date".into()));
+
+    assert_eq!(table.get_string_attribute("new_activity", &task, &[]), "3d");
+    assert_eq!(table.get_string_attribute("linear_title", &task, &[]), "20200101T000000Z");
+    assert_eq!(table.get_string_attribute("reviewed", &task, &[]), "not a date");
+    assert_eq!(table.get_string_attribute("missing", &task, &[]), "");
   }
 }
