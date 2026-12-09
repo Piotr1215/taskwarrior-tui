@@ -33,10 +33,27 @@ pub fn heading(name: &str) -> String {
 }
 
 pub fn is_handoffs(report: &str) -> bool {
-  matches!(report, "handoffs" | "handoffs-area" | "handoffs-kind" | "handoffs-issue")
+  matches!(
+    report,
+    "handoffs" | "handoffs-area" | "handoffs-kind" | "handoffs-issue" | "handoffs-slack"
+  )
 }
 
-pub fn arrange(tasks: &mut [Task], report: &str) {
+fn slack_draft(task: &Task) -> bool {
+  has_tag(task, "draft")
+    && task
+      .annotations()
+      .into_iter()
+      .flatten()
+      .filter(|note| note.description().trim_start().to_lowercase().starts_with("target:"))
+      .max_by_key(|note| **note.entry())
+      .is_some_and(|note| note.description().trim_start()[7..].trim_start().starts_with("slack:"))
+}
+
+pub fn arrange(tasks: &mut Vec<Task>, report: &str) {
+  if report == "handoffs-slack" {
+    tasks.retain(slack_draft);
+  }
   fn priority(task: &Task) -> u8 {
     match task.priority().map(String::as_str) {
       Some("H") => 0,
@@ -46,11 +63,14 @@ pub fn arrange(tasks: &mut [Task], report: &str) {
     }
   }
   tasks.sort_by(|a, b| {
+    let slack_a = report == "handoffs" && slack_draft(a);
+    let slack_b = report == "handoffs" && slack_draft(b);
+    let slack = slack_b.cmp(&slack_a);
     let settled = has_tag(a, "settled").cmp(&has_tag(b, "settled"));
     let primary = match report {
       "handoffs-area" => {
-        let sa = value(a, "stream");
-        let sb = value(b, "stream");
+        let sa = value(a, "area");
+        let sb = value(b, "area");
         sa.is_empty().cmp(&sb.is_empty()).then_with(|| sa.cmp(&sb)).then_with(|| {
           value(a, "seq")
             .parse::<u64>()
@@ -67,6 +87,7 @@ pub fn arrange(tasks: &mut [Task], report: &str) {
       _ => std::cmp::Ordering::Equal,
     };
     settled
+      .then(slack)
       .then(primary)
       .then_with(|| priority(a).cmp(&priority(b)))
       .then_with(|| (**b.entry()).cmp(&**a.entry()))
@@ -90,6 +111,7 @@ mod tests {
       .unwrap();
     if !stream.is_empty() {
       t.uda_mut().insert("stream".into(), UDAValue::Str(stream.into()));
+      t.uda_mut().insert("area".into(), UDAValue::Str(stream.into()));
     }
     t.uda_mut().insert("seq".into(), UDAValue::U64(seq));
     if settled {
@@ -121,6 +143,8 @@ mod tests {
   fn reports_sort_by_area_kind_issue_and_priority() {
     let mut a = task(1, "B", 2, false);
     let mut b = task(2, "A", 1, false);
+    a.uda_mut().insert("stream".into(), UDAValue::Str("A".into()));
+    b.uda_mut().insert("stream".into(), UDAValue::Str("B".into()));
     a.set_priority(Some("H"));
     b.set_priority(Some("L"));
     a.uda_mut().insert("issue".into(), UDAValue::Str("Z-1".into()));
@@ -132,6 +156,80 @@ mod tests {
       arrange(&mut rows, report);
       assert_eq!(rows[0].uuid().as_u128(), expected, "{report}");
     }
+  }
+  #[test]
+  fn default_handoffs_put_slack_drafts_first() {
+    use task_hookrs::annotation::Annotation;
+    let mut normal = task(1, "", 1, false);
+    normal.set_priority(Some("H"));
+    let mut low = task(2, "", 1, false);
+    low.set_priority(Some("L"));
+    low.set_tags(Some(vec!["draft".to_string()]));
+    low.set_annotations::<_, Annotation>(Some(vec![Annotation::new(low.entry().clone(), "target: slack:C/top".into())]));
+    let mut high = task(3, "", 1, true);
+    high.set_priority(Some("H"));
+    high.set_tags(Some(vec!["draft".to_string(), "settled".to_string()]));
+    high.set_annotations::<_, Annotation>(Some(vec![Annotation::new(high.entry().clone(), "target: slack:C/top".into())]));
+    let mut rows = vec![normal, low, high];
+    arrange(&mut rows, "handoffs");
+    assert_eq!(rows.iter().map(|t| t.uuid().as_u128()).collect::<Vec<_>>(), vec![2, 1, 3]);
+  }
+  #[test]
+  fn settled_slack_drafts_follow_unsettled_drafts_in_each_report() {
+    use task_hookrs::annotation::Annotation;
+    let slack = |id, settled, priority| {
+      let mut row = task(id, "", 1, settled);
+      row.set_priority(Some(priority));
+      let mut tags = vec!["draft".to_string()];
+      if settled {
+        tags.push("settled".to_string());
+      }
+      row.set_tags(Some(tags));
+      row.set_annotations::<_, Annotation>(Some(vec![Annotation::new(row.entry().clone(), "target: slack:C/top".into())]));
+      row
+    };
+    for report in ["handoffs", "handoffs-slack", "handoffs-area", "handoffs-kind", "handoffs-issue"] {
+      let mut rows = vec![slack(1, true, "H"), slack(2, false, "L")];
+      arrange(&mut rows, report);
+      assert_eq!(rows.iter().map(|t| t.uuid().as_u128()).collect::<Vec<_>>(), vec![2, 1], "{report}");
+    }
+  }
+  #[test]
+  fn slack_board_filters_and_sorts_drafts() {
+    use task_hookrs::annotation::Annotation;
+    assert!(is_handoffs("handoffs-slack"));
+
+    let date = |day| Date::from(NaiveDate::from_ymd_opt(2020, 1, day).unwrap().and_hms_opt(0, 0, 0).unwrap());
+    let slack = |id, priority, day, settled| {
+      let mut row = task(id, "", 1, settled);
+      *row.entry_mut() = date(day);
+      row.set_priority(Some(priority));
+      let mut tags = vec!["draft".to_string()];
+      if settled {
+        tags.push("settled".to_string());
+      }
+      row.set_tags(Some(tags));
+      row.set_annotations::<_, Annotation>(Some(vec![Annotation::new(date(day), "target: slack:C/top".into())]));
+      row
+    };
+    let mut retargeted = slack(6, "H", 1, false);
+    retargeted.set_annotations::<_, Annotation>(Some(vec![
+      Annotation::new(date(2), "target: email:person".into()),
+      Annotation::new(date(1), "target: slack:C/top".into()),
+    ]));
+    let mut non_draft = task(7, "", 1, false);
+    non_draft.set_annotations::<_, Annotation>(Some(vec![Annotation::new(date(1), "target: slack:C/top".into())]));
+    let mut rows = vec![
+      slack(1, "L", 3, false),
+      slack(2, "H", 1, true),
+      slack(3, "H", 1, false),
+      slack(5, "H", 2, false),
+      slack(4, "H", 2, false),
+      retargeted,
+      non_draft,
+    ];
+    arrange(&mut rows, "handoffs-slack");
+    assert_eq!(rows.iter().map(|t| t.uuid().as_u128()).collect::<Vec<_>>(), vec![4, 5, 3, 1, 2]);
   }
   #[test]
   fn groups_orders_and_sinks_settled() {
