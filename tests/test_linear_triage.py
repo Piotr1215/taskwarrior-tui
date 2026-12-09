@@ -25,6 +25,7 @@ class Screen:
     def addnstr(self, y, x, text, width): self.lines.append(text)
     def refresh(self): pass
     def getch(self): return next(self.keys)
+    def get_wch(self): return next(self.keys)
 
 
 def stream(*events):
@@ -110,6 +111,85 @@ class AssignTest(unittest.TestCase):
         self.assertEqual(warnings, ['Slack draft could not be queued: no slack id'])
 
 
+class StateTest(unittest.TestCase):
+    def states(self, nodes):
+        return {'team': {'states': {'nodes': nodes, 'pageInfo': {'hasNextPage': False, 'endCursor': None}}}}
+
+    def test_picks_exact_name_and_type(self):
+        nodes = [{'id': 'pb', 'name': 'Product Backlog', 'type': 'backlog'}, {'id': 'b', 'name': 'Backlog', 'type': 'backlog'},
+                 {'id': 'c', 'name': 'Canceled', 'type': 'canceled'}, {'id': 'a', 'name': 'Archived', 'type': 'canceled'}]
+        with patch.object(triage, 'graphql', return_value=self.states(nodes)):
+            self.assertEqual(triage.team_state('t', 'Backlog', 'backlog')['id'], 'b')
+            self.assertEqual(triage.team_state('t', 'Canceled', 'canceled')['id'], 'c')
+            with self.assertRaisesRegex(RuntimeError, 'unique Todo'):
+                triage.todo_state('t')
+
+    def test_ambiguous_state_raises(self):
+        nodes = [{'id': '1', 'name': 'Backlog', 'type': 'backlog'}, {'id': '2', 'name': 'back log', 'type': 'backlog'}]
+        with patch.object(triage, 'graphql', return_value=self.states(nodes)):
+            with self.assertRaisesRegex(RuntimeError, 'unique Backlog'):
+                triage.team_state('t', 'Backlog', 'backlog')
+
+
+class AcceptDeclineTest(unittest.TestCase):
+    before = {'id': 'i', 'team': {'id': 't'}}
+
+    def run_action(self, call, state, after_state=None, comment=None):
+        after = {'id': 'i', 'identifier': 'ENG-1', 'state': {'id': after_state or state['id'], 'name': state['name']}, 'assignee': {'id': 'x'}}
+        replies = [{'issueUpdate': {'success': True}}, comment or {'commentCreate': {'success': True}}]
+        with patch.object(triage, 'issue_details', side_effect=[self.before, after]), \
+                patch.object(triage, 'team_state', return_value=state) as lookup, \
+                patch.object(triage, 'graphql', side_effect=replies) as api:
+            result = call()
+        return result, lookup, api
+
+    def test_accept_moves_to_backlog_keeping_assignee(self):
+        issue, lookup, api = self.run_action(lambda: triage.accept('ENG-1'), {'id': 'b', 'name': 'Backlog'})
+        lookup.assert_called_once_with('t', 'Backlog', 'backlog')
+        self.assertEqual(api.call_args.args[1], {'id': 'i', 'input': {'stateId': 'b'}})
+        self.assertEqual(issue['state']['name'], 'Backlog')
+
+    def test_accept_readback_mismatch_raises(self):
+        with self.assertRaisesRegex(RuntimeError, 'readback'):
+            self.run_action(lambda: triage.accept('ENG-1'), {'id': 'b', 'name': 'Backlog'}, after_state='triage')
+
+    def test_decline_cancels_then_comments(self):
+        (issue, warnings), lookup, api = self.run_action(lambda: triage.decline('ENG-1', 'duplicate of ENG-2'), {'id': 'c', 'name': 'Canceled'})
+        lookup.assert_called_once_with('t', 'Canceled', 'canceled')
+        update, comment = api.call_args_list
+        self.assertEqual(update.args[1], {'id': 'i', 'input': {'stateId': 'c'}})
+        self.assertEqual(comment.args[1], {'input': {'issueId': 'i', 'body': 'duplicate of ENG-2'}})
+        self.assertEqual((issue['state']['name'], warnings), ('Canceled', []))
+
+    def test_decline_without_reason_posts_nothing(self):
+        (_, warnings), _, api = self.run_action(lambda: triage.decline('ENG-1', ''), {'id': 'c', 'name': 'Canceled'})
+        self.assertEqual(api.call_count, 1)
+        self.assertEqual(warnings, [])
+
+    def test_failed_comment_is_a_warning(self):
+        (_, warnings), _, _ = self.run_action(lambda: triage.decline('ENG-1', 'why'), {'id': 'c', 'name': 'Canceled'},
+                                              comment={'commentCreate': {'success': False}})
+        self.assertEqual(warnings, ['The decline reason was not posted: Linear did not confirm the comment'])
+
+
+class ReasonPromptTest(unittest.TestCase):
+    def prompt(self, keys):
+        screen = Screen(keys)
+        with patch.object(triage.curses, 'curs_set'):
+            return triage.reason_prompt(screen, 'ENG-1: Broken'), screen
+
+    def test_types_edits_and_submits(self):
+        result, screen = self.prompt(['d', 'u', 'p', 'x', triage.curses.KEY_BACKSPACE, ' ', '\n'])
+        self.assertEqual(result, 'dup')
+        self.assertEqual(screen.lines[0], 'Decline ENG-1: Broken')
+
+    def test_enter_alone_declines_without_reason(self):
+        self.assertEqual(self.prompt([10])[0], '')
+
+    def test_escape_cancels(self):
+        self.assertIsNone(self.prompt(['a', '\x1b'])[0])
+
+
 class MainTest(unittest.TestCase):
     def test_assign_writes_outcome_line(self):
         issue = {'identifier': 'ENG-1', 'assignee': {'name': 'Bob Builder'}, 'state': {'name': 'Todo'}}
@@ -145,8 +225,32 @@ class MainTest(unittest.TestCase):
             assign.assert_not_called()
             self.assertFalse(outcome.exists())
 
+    def test_accept_and_decline_write_outcome(self):
+        issue = {'identifier': 'ENG-1', 'state': {'name': 'Backlog'}}
+        with tempfile.TemporaryDirectory() as folder:
+            outcome = pathlib.Path(folder) / 'outcome'
+            with patch.object(triage, 'accept', return_value=issue), patch('builtins.print'):
+                triage.main(['accept', 'ENG-1', str(outcome), 'Broken'])
+            self.assertEqual(outcome.read_text(), 'ENG-1 → Backlog\n')
+            outcome.unlink()
+            declined = {'identifier': 'ENG-1', 'state': {'name': 'Canceled'}}
+            with patch.object(triage.curses, 'wrapper', return_value='not ours') as wrapper, \
+                    patch.object(triage, 'decline', return_value=(declined, [])) as decline, patch('builtins.print'):
+                triage.main(['decline', 'ENG-1', str(outcome), 'Broken'])
+            self.assertEqual(wrapper.call_args.args[:2], (triage.reason_prompt, 'ENG-1: Broken'))
+            decline.assert_called_once_with('ENG-1', 'not ours')
+            self.assertEqual(outcome.read_text(), 'ENG-1 → Canceled\n')
+
+    def test_cancelled_decline_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            outcome = pathlib.Path(folder) / 'outcome'
+            with patch.object(triage.curses, 'wrapper', return_value=None), patch.object(triage, 'decline') as decline:
+                triage.main(['decline', 'ENG-1', str(outcome)])
+            decline.assert_not_called()
+            self.assertFalse(outcome.exists())
+
     def test_usage(self):
-        for argv in ([], ['assign', 'ENG-1'], ['other', 'ENG-1']):
+        for argv in ([], ['assign', 'ENG-1'], ['accept', 'ENG-1'], ['decline', 'ENG-1'], ['other', 'ENG-1']):
             with self.assertRaisesRegex(ValueError, 'usage'):
                 triage.main(argv)
 

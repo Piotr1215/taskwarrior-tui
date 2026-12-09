@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Linear Triage interaction for taskwarrior-tui. Uses no third-party packages.
 
-  linear_triage.py assign <issue> <result-file> [<title>]
+  linear_triage.py assign|accept|decline <issue> <result-file> [<title>]
   linear_triage.py details <issue>
 
 assign shows a picker of the configured people, moves the issue to its team's
-Todo state with the chosen assignee, reads it back, optionally queues a Slack
-draft, and writes a one-line outcome to <result-file>. The TUI then syncs the
-task in the background, so the row leaves the Triage view.
+Todo state with the chosen assignee, reads it back, and optionally queues a
+Slack draft. accept moves the issue to its team's Backlog, as Linear's Accept
+does. decline asks for an optional reason, moves the issue to Canceled and posts
+the reason as a comment, as Linear's Decline does. Each writes a one-line
+outcome to <result-file>; the TUI then syncs the task in the background, so the
+row leaves the Triage view.
 
 details saves the live issue, its metadata and its comments as Markdown and
 shows the file rendered by glow, or in the pager when glow is missing.
@@ -249,14 +252,16 @@ def show(path):
     subprocess.run(pager + [str(path)], check=True)
 
 
-def todo_state(team_id):
+def team_state(team_id, name, kind):
+    """The team's one workflow state with this name (case and spaces ignored) and type."""
     cursor, seen, states = None, set(), []
+    wanted = name.lower().replace(' ', '')
     while True:
         team = graphql('''query($id:String!,$cursor:String) { team(id:$id) { states(first:50,after:$cursor) { nodes { id name type } pageInfo { hasNextPage endCursor } } } }''', {'id': team_id, 'cursor': cursor})['team']
         if not team:
             raise RuntimeError('Team not found')
         page = team['states']
-        states.extend(s for s in page['nodes'] if s['name'].lower().replace(' ', '') == 'todo' and s['type'] == 'unstarted')
+        states.extend(s for s in page['nodes'] if s['name'].lower().replace(' ', '') == wanted and s['type'] == kind)
         if not page['pageInfo']['hasNextPage']:
             break
         cursor = page['pageInfo']['endCursor']
@@ -264,20 +269,52 @@ def todo_state(team_id):
             raise RuntimeError('Linear state pagination incomplete')
         seen.add(cursor)
     if len(states) != 1:
-        raise RuntimeError('Could not find a unique Todo state for this team')
+        raise RuntimeError(f'Could not find a unique {name} state for this team')
     return states[0]
+
+
+def todo_state(team_id):
+    return team_state(team_id, 'Todo', 'unstarted')
+
+
+def update(issue, state, extra=None):
+    """Set the state (and any extra fields) and return the issue as Linear reads it back."""
+    result = graphql('''mutation($id:String!,$input:IssueUpdateInput!) { issueUpdate(id:$id,input:$input) { success } }''', {'id': issue['id'], 'input': {'stateId': state['id'], **(extra or {})}})
+    if not result['issueUpdate']['success']:
+        raise RuntimeError('Linear did not confirm the update')
+    actual = issue_details(issue['id'])
+    extra = extra or {}
+    wrong_assignee = 'assigneeId' in extra and (actual.get('assignee') or {}).get('id') != extra['assigneeId']
+    if actual['state']['id'] != state['id'] or wrong_assignee:
+        raise RuntimeError('Linear readback did not match the requested change')
+    return actual
+
+
+def accept(identifier):
+    """Move the issue to its team's Backlog, keeping the assignee."""
+    issue = issue_details(identifier)
+    return update(issue, team_state(issue['team']['id'], 'Backlog', 'backlog'))
+
+
+def decline(identifier, reason):
+    """Move the issue to Canceled, then post the reason. Returns (issue, warnings)."""
+    issue = issue_details(identifier)
+    actual = update(issue, team_state(issue['team']['id'], 'Canceled', 'canceled'))
+    warnings = []
+    if reason:
+        try:
+            created = graphql('''mutation($input:CommentCreateInput!) { commentCreate(input:$input) { success } }''', {'input': {'issueId': actual['id'], 'body': reason}})
+            if not created['commentCreate']['success']:
+                raise RuntimeError('Linear did not confirm the comment')
+        except (OSError, RuntimeError, KeyError) as error:
+            warnings.append('The decline reason was not posted: ' + str(error))
+    return actual, warnings
 
 
 def assign(identifier, user, draft):
     """Assign and move to Todo, verified by readback. Returns (issue, draft note, warnings)."""
     issue = issue_details(identifier)
-    state = todo_state(issue['team']['id'])
-    result = graphql('''mutation($id:String!,$input:IssueUpdateInput!) { issueUpdate(id:$id,input:$input) { success } }''', {'id': issue['id'], 'input': {'assigneeId': user['id'], 'stateId': state['id']}})
-    if not result['issueUpdate']['success']:
-        raise RuntimeError('Linear did not confirm the update')
-    actual = issue_details(issue['id'])
-    if actual['state']['id'] != state['id'] or (actual.get('assignee') or {}).get('id') != user['id']:
-        raise RuntimeError('Linear readback did not match the requested assignment and state')
+    actual = update(issue, todo_state(issue['team']['id']), {'assigneeId': user['id']})
     note, warnings = '', []
     if draft and user['id'] == SELF_ID:
         note = 'no draft to yourself'
@@ -318,29 +355,70 @@ def picker(screen, entries, label=''):
             return entries[selected], draft
 
 
+def reason_prompt(screen, label):
+    """Read an optional decline reason. Enter declines, Esc cancels (None)."""
+    text = ''
+    curses.curs_set(1)
+    while True:
+        screen.erase()
+        rows = [f'Decline {label}', 'Enter: decline   Esc: cancel', '', 'Reason (optional, posted as a comment):', '> ' + text]
+        height, width = screen.getmaxyx()
+        for y, line in enumerate(rows[:max(0, height - 1)]):
+            screen.addnstr(y, 0, line, max(0, width - 1))
+        screen.refresh()
+        key = screen.get_wch()
+        if key in ('\x1b', 27):
+            return None
+        if key in ('\n', '\r', 10, 13, curses.KEY_ENTER):
+            return text.strip()
+        if key in (curses.KEY_BACKSPACE, '\x7f', '\b', 127, 8):
+            text = text[:-1]
+        elif isinstance(key, str) and key.isprintable():
+            text += key
+
+
+def finish(path, line, warnings):
+    """Write the outcome line for the TUI; show warnings and wait so they are read."""
+    Path(path).write_text(line + '\n')
+    if warnings:
+        print(line)
+        for warning in warnings:
+            print(warning)
+        input('Press Enter to return to the TUI. ')
+
+
 def main(argv):
-    if len(argv) < 2 or argv[0] not in ('assign', 'details') or (argv[0] == 'assign' and len(argv) < 3):
-        raise ValueError('usage: linear_triage.py assign <issue> <result-file> [<title>] | details <issue>')
+    actions = ('assign', 'accept', 'decline', 'details')
+    if len(argv) < 2 or argv[0] not in actions or (argv[0] != 'details' and len(argv) < 3):
+        raise ValueError('usage: linear_triage.py assign|accept|decline <issue> <result-file> [<title>] | details <issue>')
     action, identifier = argv[0], argv[1]
     if action == 'details':
         issue = issue_details(identifier)
         show(save_details(issue['identifier'], details_markdown(issue, comments(issue['id']))))
         return
     label = f"{identifier}: {argv[3]}" if len(argv) > 3 and argv[3] else identifier
+    if action == 'accept':
+        print(f'Accepting {identifier} into Backlog...', flush=True)
+        issue = accept(identifier)
+        finish(argv[2], f"{issue['identifier']} → {issue['state']['name']}", [])
+        return
     # Esc otherwise waits a full second for an escape sequence.
     os.environ.setdefault('ESCDELAY', '25')
+    if action == 'decline':
+        reason = curses.wrapper(reason_prompt, label)
+        if reason is None:
+            return
+        print(f'Declining {identifier}...', flush=True)
+        issue, warnings = decline(identifier, reason)
+        finish(argv[2], f"{issue['identifier']} → {issue['state']['name']}", warnings)
+        return
     choice = curses.wrapper(picker, users(), label)
     if not choice:
         return
     print(f'Assigning {identifier} to {choice[0]["name"]}...', flush=True)
     issue, note, warnings = assign(identifier, *choice)
     # One line the TUI shows while it syncs the task, for example "ENG-1 → Dmytro, draft queued".
-    Path(argv[2]).write_text(f"{issue['identifier']} → {choice[0]['name']}{', ' + note if note else ''}\n")
-    if warnings:
-        print(f"Assigned {issue['identifier']} to {issue['assignee']['name']}; state: {issue['state']['name']}.")
-        for warning in warnings:
-            print(warning)
-        input('Press Enter to return to the TUI. ')
+    finish(argv[2], f"{issue['identifier']} → {choice[0]['name']}{', ' + note if note else ''}", warnings)
 
 
 if __name__ == '__main__':
