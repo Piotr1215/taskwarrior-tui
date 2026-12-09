@@ -33,7 +33,10 @@ pub fn heading(name: &str) -> String {
 }
 
 pub fn is_handoffs(report: &str) -> bool {
-  matches!(report, "handoffs" | "handoffs-area" | "handoffs-kind" | "handoffs-issue" | "handoffs-slack")
+  matches!(
+    report,
+    "handoffs" | "handoffs-area" | "handoffs-kind" | "handoffs-issue" | "handoffs-slack"
+  )
 }
 
 fn slack_draft(task: &Task) -> bool {
@@ -202,7 +205,9 @@ mod tests {
       *row.entry_mut() = date(day);
       row.set_priority(Some(priority));
       let mut tags = vec!["draft".to_string()];
-      if settled { tags.push("settled".to_string()); }
+      if settled {
+        tags.push("settled".to_string());
+      }
       row.set_tags(Some(tags));
       row.set_annotations::<_, Annotation>(Some(vec![Annotation::new(date(day), "target: slack:C/top".into())]));
       row
@@ -214,8 +219,15 @@ mod tests {
     ]));
     let mut non_draft = task(7, "", 1, false);
     non_draft.set_annotations::<_, Annotation>(Some(vec![Annotation::new(date(1), "target: slack:C/top".into())]));
-    let mut rows = vec![slack(1, "L", 3, false), slack(2, "H", 1, true), slack(3, "H", 1, false),
-      slack(5, "H", 2, false), slack(4, "H", 2, false), retargeted, non_draft];
+    let mut rows = vec![
+      slack(1, "L", 3, false),
+      slack(2, "H", 1, true),
+      slack(3, "H", 1, false),
+      slack(5, "H", 2, false),
+      slack(4, "H", 2, false),
+      retargeted,
+      non_draft,
+    ];
     arrange(&mut rows, "handoffs-slack");
     assert_eq!(rows.iter().map(|t| t.uuid().as_u128()).collect::<Vec<_>>(), vec![4, 5, 3, 1, 2]);
   }
