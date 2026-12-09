@@ -3,23 +3,81 @@
 import curses
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 
 CONFIG = Path.home() / '.config/taskwarrior-tui/linear-triage.json'
+SELF_ID = 'ee9aac7c-392b-4587-84a4-a250a8711b80'
 API = 'https://api.linear.app/graphql'
 DEFAULT_USERS = [
-    {'name': 'Peter', 'id': '3650bb93-95df-49e3-9020-a9b62103f13f'},
-    {'name': 'Dmytro', 'id': '6b317f69-28fc-4066-83e6-d20e50d6d3e2'},
-    {'name': 'Arnold', 'id': 'ab7bc3dd-1dcc-4b10-8f80-47ade2d8ce03'},
-    {'name': 'Caue', 'id': '684b3846-ea9f-40f8-8311-d32b3e349018'},
-    {'name': 'Ahmed', 'id': '0db20a16-3c4f-41c4-8712-10e2d73c2e98'},
-    {'name': 'Piotr', 'id': 'ee9aac7c-392b-4587-84a4-a250a8711b80'},
+    {'name': 'Peter', 'id': '3650bb93-95df-49e3-9020-a9b62103f13f', 'slack_id': 'U0BDK8PFC15'},
+    {'name': 'Dmytro', 'id': '6b317f69-28fc-4066-83e6-d20e50d6d3e2', 'slack_id': 'U08Q31TEY5U'},
+    {'name': 'Arnold', 'id': 'ab7bc3dd-1dcc-4b10-8f80-47ade2d8ce03', 'slack_id': 'U0CP1J92MPA'},
+    {'name': 'Caue', 'id': '684b3846-ea9f-40f8-8311-d32b3e349018', 'slack_id': 'U0BL9697PR8'},
+    {'name': 'Ahmed', 'id': '0db20a16-3c4f-41c4-8712-10e2d73c2e98', 'slack_id': 'U07B9JUL61H'},
+    {'name': 'Piotr', 'id': SELF_ID, 'slack_id': 'U07JL0N3B33'},
 ]
+
+# The TUI embeds this script with python -c, so the detached process receives
+# its program explicitly rather than relying on a source file on disk.
+JOB_CODE = r'''
+import fcntl, json, os, re, subprocess, sys
+from pathlib import Path
+data = json.loads(sys.argv[1])
+env = os.environ.copy()
+env['CLAUDE_CONFIG_DIR'] = env.get('CLAUDE_WORK_CONFIG_DIR') or str(Path.home() / '.claude-work')
+env['AGENT_LAUNCH'] = '1'
+for key in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDECODE'):
+    env.pop(key, None)
+channel = data['slack_id']
+directory = Path(env.get('SLACK_BRIEF_DIR') or Path.home() / '.local/state/gordon/slack-briefs')
+directory.mkdir(parents=True, exist_ok=True)
+brief = directory / (channel + '-top-' + data['job_id'] + '.md')
+lock = directory / (channel + '-triage.lock')
+with lock.open('a') as locked:
+    fcntl.flock(locked, fcntl.LOCK_EX)
+    intent = 'Piotr assigned you ' + data['identifier'] + ' ' + data['title'] + ', please look into it. ' + data['url']
+    prompt = ('Research a top-level DM to channel ' + channel + ', thread none. Intent: ' + intent +
+              '. Write the brief using the existing helper with filename ' + brief.name + '.')
+    cmd = ['claude', '-p', '--agent', 'slack-brief', '--model', 'haiku', '--effort', 'low', '--no-session-persistence', prompt]
+    print('Researching recipient and issue', flush=True)
+    result = subprocess.run(cmd, env=env, timeout=600)
+    if result.returncode or not brief.is_file():
+        sys.exit('Brief failed or was not written; draft not attempted')
+    prompt = ('Read the research brief at ' + str(brief) + '. Create exactly one Slack draft using '
+              'mcp__claude_ai_Slack__slack_send_message_draft for channel_id ' + channel +
+              '. The message is one or two short sentences: ' + intent +
+              '. Never send a message. Report any tool error and do not claim a draft was created if it failed.')
+    cmd = ['claude', '-p', '--model', 'sonnet', '--tools', 'ToolSearch,Read', '--allowedTools',
+           'mcp__claude_ai_Slack__slack_send_message_draft', '--permission-mode', 'dontAsk',
+           '--no-session-persistence', prompt]
+    print('Creating draft', flush=True)
+    result = subprocess.run(cmd, env=env, timeout=600)
+    if result.returncode:
+        sys.exit('Draft command failed')
+'''
+
+
+def queue_draft(issue, user):
+    slack_id = user.get('slack_id', '')
+    if not re.fullmatch(r'U[A-Z0-9]+', slack_id):
+        raise ValueError('No valid Slack user ID is configured for this assignee')
+    job_id = uuid.uuid4().hex
+    log_dir = Path.home() / '.local/state/taskwarrior-tui/linear-drafts'
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / (job_id + '.log')
+    data = {'slack_id': slack_id, 'job_id': job_id, 'identifier': issue['identifier'],
+            'title': issue['title'], 'url': issue['url']}
+    with os.fdopen(os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as log:
+        subprocess.Popen([sys.executable, '-c', JOB_CODE, json.dumps(data)], stdin=subprocess.DEVNULL,
+                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    return str(log_path)
 
 
 def graphql(query, variables):
@@ -111,8 +169,11 @@ def assign(identifier, user, draft, sync_command, task_uuid):
     if actual['state']['id'] != state['id'] or (actual.get('assignee') or {}).get('id') != user['id']:
         raise RuntimeError('Linear readback did not match the requested assignment and state')
     warnings = []
-    if draft:
-        warnings.append('Slack draft skipped: no verified headless draft-only path is configured.')
+    if draft and user['id'] != SELF_ID:
+        try:
+            warnings.append('Slack draft queued; log: ' + queue_draft(actual, user))
+        except (OSError, ValueError, KeyError) as error:
+            warnings.append('Slack draft could not be queued: ' + str(error))
     try:
         argv = shlex.split(sync_command)
         if not argv:
