@@ -3877,6 +3877,11 @@ impl TaskwarriorTui {
   }
 
   fn task_sync_issue(&mut self) -> Result<(), String> {
+    self.task_sync_issue_labeled(None)
+  }
+
+  // label replaces the issue id in the footer's sync status.
+  fn task_sync_issue_labeled(&mut self, label: Option<String>) -> Result<(), String> {
     let task = self.task_current().ok_or_else(|| "Select a task to sync.".to_string())?;
     let nonempty = |name: &str| matches!(task.uda().get(name), Some(UDAValue::Str(value)) if !value.trim().is_empty());
     let source_issue = has_tag(&task, "view")
@@ -3907,7 +3912,7 @@ impl TaskwarriorTui {
         _ => None,
       })
       .unwrap_or_else(|| task.uuid().to_string());
-    self.sync_status = Some((self.job_seq + 1, issue, None));
+    self.sync_status = Some((self.job_seq + 1, label.unwrap_or(issue), None));
     self.queue_write(TaskWrite::new("Sync issue", true, Select::Nothing, (command, None)), &[]);
     Ok(())
   }
@@ -3918,21 +3923,38 @@ impl TaskwarriorTui {
       Some(UDAValue::Str(value)) if !value.trim().is_empty() => value.trim().to_owned(),
       _ => return Err("Selected task has no linked Linear issue.".into()),
     };
+    // assign writes one line here once Linear confirms the change.
+    let outcome = std::env::temp_dir().join(format!("taskwarrior-tui-triage-{}.txt", Uuid::new_v4()));
+    let mut command = self.linear_triage_command(action, &issue, &task, &outcome);
     self.wait_for_writes();
     self.pause_tui().await.map_err(|e| e.to_string())?;
-    let status = std::process::Command::new("python3")
-      .arg("-c")
-      .arg(include_str!("../scripts/linear_triage.py"))
-      .arg(action)
-      .arg(issue)
-      .arg(task.uuid().to_string())
-      .arg(&self.config.uda_sync_issue_command)
-      .status();
+    let status = command.status();
     self.resume_tui().await.map_err(|e| e.to_string())?;
+    let label = std::fs::read_to_string(&outcome).ok();
+    let _ = std::fs::remove_file(&outcome);
+    self.sync_after_triage(label)?;
     match status {
       Ok(status) if status.success() => Ok(()),
       Ok(status) => Err(format!("Linear Triage failed ({status}).")),
       Err(error) => Err(format!("Could not start Linear Triage: {error}")),
+    }
+  }
+
+  fn linear_triage_command(&self, action: &str, issue: &str, task: &Task, outcome: &std::path::Path) -> std::process::Command {
+    let mut command = std::process::Command::new("python3");
+    command.arg("-c").arg(include_str!("../scripts/linear_triage.py")).arg(action).arg(issue);
+    if action == "assign" {
+      command.arg(outcome).arg(task.description());
+    }
+    command
+  }
+
+  // A confirmed assignment syncs the selected task in the background, so the
+  // footer shows the change and the row leaves Triage once the sync lands.
+  fn sync_after_triage(&mut self, label: Option<String>) -> Result<(), String> {
+    match label.as_deref().map(str::trim).filter(|label| !label.is_empty()) {
+      Some(label) => self.task_sync_issue_labeled(Some(label.to_string())),
+      None => Ok(()),
     }
   }
 
@@ -6638,6 +6660,7 @@ mod tests {
     test_selection_signal_and_handoff_navigation().await;
     test_handoff_key_preserves_configured_action().await;
     test_sync_issue_background().await;
+    test_triage_assign_syncs_with_outcome().await;
     test_sync_confirmation_expires().await;
     test_handoff_start_stop_dispatch().await;
     test_started_agent_handoff_s_stops().await;
@@ -7368,6 +7391,53 @@ mod tests {
     assert!(matches!(&app.sync_status, Some((seq, issue, Some(_))) if *seq == latest.0 && issue == "DEVOPS-123"));
     app.tasks[0].uda_mut().insert("view_kind".into(), UDAValue::Str("project".into()));
     assert!(app.task_sync_issue().is_err());
+  }
+
+  async fn test_triage_assign_syncs_with_outcome() {
+    let mut app = TaskwarriorTui::new("next", false).await.unwrap();
+    let (jobs, queue) = std::sync::mpsc::channel();
+    let (_sender, results) = tokio::sync::mpsc::unbounded_channel();
+    app.worker = Some(Worker { jobs, results });
+    app.report = "triage".into();
+    app.current_selection = 0;
+    app.config.uda_sync_issue_command = "~/sync --task".into();
+    app.tasks[0].uda_mut().insert("linear_issue_id".into(), UDAValue::Str("ENG-1".into()));
+    let task = app.task_current().unwrap();
+    let outcome = std::path::Path::new("/tmp/outcome.txt");
+    let args = |command: std::process::Command| command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+    let assign = args(app.linear_triage_command("assign", "ENG-1", &task, outcome));
+    assert_eq!(assign[0], "-c");
+    assert_eq!(assign[2..], ["assign", "ENG-1", "/tmp/outcome.txt", task.description()]);
+    assert_eq!(
+      args(app.linear_triage_command("details", "ENG-1", &task, outcome))[2..],
+      ["details", "ENG-1"]
+    );
+
+    // Cancelled or failed: no outcome line, no sync.
+    for label in [None, Some(" \n".to_string())] {
+      app.sync_after_triage(label).unwrap();
+      assert!(app.sync_status.is_none());
+      assert!(queue.try_recv().is_err());
+    }
+
+    app.sync_after_triage(Some("ENG-1 → Dmytro, draft queued\n".into())).unwrap();
+    let (_, Job::Write(write)) = queue.try_recv().unwrap() else {
+      panic!("expected sync write")
+    };
+    assert_eq!(write.label, "Sync issue");
+    assert_eq!(
+      write.cmd.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+      vec!["--task".to_string(), task.uuid().to_string()]
+    );
+    assert!(matches!(&app.sync_status, Some((_, label, None)) if label == "ENG-1 → Dmytro, draft queued"));
+    let mut terminal = Terminal::new(TestBackend::new(160, 20)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let footer = (0..20)
+      .map(|y| (0..160).map(|x| terminal.backend().buffer()[(x, y)].symbol()).collect::<String>())
+      .find(|row| row.contains("[Syncing"))
+      .unwrap_or_default();
+    assert!(footer.contains("[Syncing ENG-1 → Dmytro, draft queued…]"), "{footer}");
+    assert!(footer.contains("7 assign") && footer.contains("z details"), "{footer}");
   }
 
   async fn test_sync_issue_background() {
