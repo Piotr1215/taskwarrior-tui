@@ -26,6 +26,7 @@ fn keycode_for(name: &str, kc: &KeyConfig) -> KeyCode {
     "quit" => kc.quit,
     "refresh" => kc.refresh,
     "gordon" => kc.gordon,
+    "answer" => kc.answer,
     "next_tab" => kc.next_tab,
     "previous_tab" => kc.previous_tab,
     "filter" => kc.filter,
@@ -140,8 +141,10 @@ mod tests {
   fn renders_project_filter_control_key() {
     let keys = KeyConfig::default();
     assert_eq!(
-      render_help(&keys, "{{project_filter}} {{filter}} {{refresh}} {{report_menu}} {{gordon}}"),
-      "^P / ^R r ^G"
+      render_help(&keys, "{{project_filter}} {{filter}} {{refresh}} {{report_menu}} {{gordon}} {{answer}}"),
+      "^P / ^R r ^G ^A"
     );
+    let keys = KeyConfig::new("uda.taskwarrior-tui.keyconfig.answer Q\n").unwrap();
+    assert_eq!(render_help(&keys, "{{gordon}} {{answer}}"), "^G Q");
   }
 }

@@ -3916,6 +3916,22 @@ impl TaskwarriorTui {
     Ok(command)
   }
 
+  fn answer_command(&self) -> Result<std::process::Command, String> {
+    let args = shlex::split(&self.config.uda_answer_command)
+      .filter(|args| !args.is_empty())
+      .ok_or_else(|| "Configure uda.taskwarrior-tui.answer.command with a valid command first.".to_string())?;
+    let task = self.task_current().ok_or_else(|| "Select a task to ask about.".to_string())?;
+    let program = shellexpand::tilde(&args[0]);
+    let mut command = std::process::Command::new(program.as_ref());
+    command
+      .args(&args[1..])
+      .arg(task.uuid().to_string())
+      .env("TASKWARRIOR_TUI_REPORT", &self.report)
+      .env("TASKWARRIOR_TUI_VIEW_VERSION", "4")
+      .stdin(std::process::Stdio::null());
+    Ok(command)
+  }
+
   fn task_sync_issue(&mut self) -> Result<(), String> {
     self.task_sync_issue_labeled(None)
   }
@@ -4001,6 +4017,12 @@ impl TaskwarriorTui {
   fn task_send_gordon(&mut self) -> Result<(), String> {
     let command = self.gordon_command()?;
     self.queue_write(TaskWrite::new("Gordon", true, Select::Nothing, (command, None)), &[]);
+    Ok(())
+  }
+
+  fn task_send_answer(&mut self) -> Result<(), String> {
+    let command = self.answer_command()?;
+    self.queue_write(TaskWrite::new("Answer", true, Select::Nothing, (command, None)), &[]);
     Ok(())
   }
 
@@ -4967,6 +4989,11 @@ impl TaskwarriorTui {
             }
           } else if input == self.keyconfig.gordon {
             if let Err(error) = self.task_send_gordon() {
+              self.error = Some(error);
+              self.mode = Mode::Tasks(Action::Error);
+            }
+          } else if input == self.keyconfig.answer {
+            if let Err(error) = self.task_send_answer() {
               self.error = Some(error);
               self.mode = Mode::Tasks(Action::Error);
             }
@@ -6748,6 +6775,7 @@ mod tests {
     test_undo_and_add_run_in_background().await;
     test_background_shortcut_keeps_the_terminal().await;
     test_gordon_keeps_the_terminal_and_sends_only_current_task().await;
+    test_answer_keeps_the_terminal_and_sends_only_current_task().await;
     test_selection_signal_and_handoff_navigation().await;
     test_handoff_key_preserves_configured_action().await;
     test_sync_issue_background().await;
@@ -8781,6 +8809,61 @@ mod tests {
     app.update_task_table_state();
     terminal.draw(|f| app.draw(f)).unwrap();
     assert!(!signal.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  async fn test_answer_keeps_the_terminal_and_sends_only_current_task() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("taskwarrior-tui-answer-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("answer helper.sh");
+    let log = dir.join("argv.log");
+    std::fs::write(
+      &script,
+      format!(
+        "#!/bin/sh\nif read -r value; then exit 2; fi\nsleep 1\nprintf '%s\\n' \"$TASKWARRIOR_TUI_REPORT\" \"$TASKWARRIOR_TUI_VIEW_VERSION\" \"$#\" \"$1\" \"$2\" > '{}'\n",
+        log.display()
+      ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut app = TaskwarriorTui::new("next", false).await.unwrap();
+    app.worker = Some(Worker::spawn());
+    app.config.uda_answer_command.clear();
+    app.handle_input(KeyCode::Ctrl('a')).await.unwrap();
+    assert_eq!(app.mode, Mode::Tasks(Action::Error));
+    assert_eq!(
+      app.error.as_deref(),
+      Some("Configure uda.taskwarrior-tui.answer.command with a valid command first.")
+    );
+    app.mode = Mode::Tasks(Action::Report);
+    app.error = None;
+    app.config.uda_answer_command = format!("'{}' 'fixed argument'", script.display());
+    let uuid = *app.task_current().unwrap().uuid();
+    let other = app.tasks.iter().find(|task| task.uuid() != &uuid).unwrap().uuid();
+    app.marked.insert(*other);
+    let args = app
+      .answer_command()
+      .unwrap()
+      .get_args()
+      .map(|arg| arg.to_string_lossy().into_owned())
+      .collect::<Vec<_>>();
+    assert_eq!(args, vec!["fixed argument".to_string(), uuid.to_string()]);
+
+    let start = Instant::now();
+    app.handle_input(KeyCode::Ctrl('a')).await.unwrap();
+    assert!(start.elapsed() < Duration::from_millis(500), "Answer action blocked the UI");
+    assert_eq!(app.mode, Mode::Tasks(Action::Report));
+    assert_eq!(app.task_current().unwrap().uuid(), &uuid);
+    app.wait_for_writes();
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), format!("next\n4\n2\nfixed argument\n{uuid}\n"));
+
+    app.tasks.clear();
+    app.handle_input(KeyCode::Ctrl('a')).await.unwrap();
+    assert_eq!(app.mode, Mode::Tasks(Action::Error));
+    assert_eq!(app.error.as_deref(), Some("Select a task to ask about."));
     std::fs::remove_dir_all(dir).unwrap();
   }
 
