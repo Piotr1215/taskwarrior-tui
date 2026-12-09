@@ -248,3 +248,13 @@ uda.taskwarrior-tui.gordon.command=~/.local/bin/send-task-to-gordon
 ```
 
 Press `Ctrl+G` to send the selected task without pressing Enter. The command runs in the background without input, with the selected task's full UUID appended as one argument. The command defaults to empty.
+
+## Ask about a task
+
+Set a command in your Taskwarrior configuration:
+
+```plaintext
+uda.taskwarrior-tui.answer.command=~/.local/bin/ask-about-task
+```
+
+Press `Ctrl+A` to run it for the selected task. It runs like the Gordon command: in the background, without input, with the full UUID appended as one argument, and empty by default. A command can type `/btw` and the task into a Claude Code pane without Enter, so you type only your question and Claude Code answers it as a side question.

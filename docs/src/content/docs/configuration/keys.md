@@ -12,6 +12,8 @@ uda.taskwarrior-tui.keyconfig.quit=q
 # Refresh defaults to Ctrl+R.
 # Gordon defaults to Ctrl+G; uncomment to remap it to a single character.
 # uda.taskwarrior-tui.keyconfig.gordon=Q
+# Answer defaults to Ctrl+A; uncomment to remap it to a single character.
+# uda.taskwarrior-tui.keyconfig.answer=W
 uda.taskwarrior-tui.keyconfig.go-to-bottom=G
 uda.taskwarrior-tui.keyconfig.go-to-top=g
 uda.taskwarrior-tui.keyconfig.down=j
@@ -51,3 +53,5 @@ native charts and aggregate commands, such as `burndown` and `summary`, stay out
 the picker. The waiting report includes hidden tasks that match the active context.
 
 Press `Ctrl+G` to send the selected task to Gordon without pressing Enter. Configure the command first as described in [Advanced Configuration](../advanced/).
+
+Press `Ctrl+A` to ask about the selected task, for example as a `/btw` side question in Gordon's Claude Code pane. Configure the command first as described in [Advanced Configuration](../advanced/).
