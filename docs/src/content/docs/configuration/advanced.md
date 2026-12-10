@@ -257,4 +257,4 @@ Set a command in your Taskwarrior configuration:
 uda.taskwarrior-tui.answer.command=~/.local/bin/ask-about-task
 ```
 
-Press `Ctrl+A` to run it for the selected task. It runs like the Gordon command: in the background, without input, with the full UUID appended as one argument, and empty by default. A command can type `/btw` and the task into a Claude Code pane without Enter, so you type only your question and Claude Code answers it as a side question.
+Press `Ctrl+A` to run it for the selected task. It runs like the Gordon command: in the background, without input, with the full UUID appended as one argument, and empty by default. A command can type `/subtask` and the task into a Claude Code pane without Enter, so you type only your ask and Claude Code runs it as a background subtask with the session's context and tools.

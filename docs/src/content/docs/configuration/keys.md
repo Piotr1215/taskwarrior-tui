@@ -54,4 +54,4 @@ the picker. The waiting report includes hidden tasks that match the active conte
 
 Press `Ctrl+G` to send the selected task to Gordon without pressing Enter. Configure the command first as described in [Advanced Configuration](../advanced/).
 
-Press `Ctrl+A` to ask about the selected task, for example as a `/btw` side question in Gordon's Claude Code pane. Configure the command first as described in [Advanced Configuration](../advanced/).
+Press `Ctrl+A` to ask about the selected task, for example as a `/subtask` in Gordon's Claude Code pane. Configure the command first as described in [Advanced Configuration](../advanced/).
