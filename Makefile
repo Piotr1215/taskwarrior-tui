@@ -33,8 +33,14 @@ fmt: ## Format the code
 clippy: ## Run clippy lints
 	cargo clippy -- -D warnings
 
+LOCAL_INSTALLER ?= $(HOME)/.local/bin/taskwarrior-tui-install
+
 install: ## Install the binary locally
-	cargo install --path . --locked --force
+	@if [ -x "$(LOCAL_INSTALLER)" ]; then \
+		"$(LOCAL_INSTALLER)" --install --source "$(CURDIR)"; \
+	else \
+		cargo install --path . --locked --force; \
+	fi
 
 clean: ## Clean build artifacts
 	cargo clean
