@@ -3976,23 +3976,62 @@ impl TaskwarriorTui {
   async fn linear_triage(&mut self, action: &str) -> Result<(), String> {
     let task = self.task_current().ok_or_else(|| "Select a Linear issue first.".to_string())?;
     let issue = match task.uda().get("linear_issue_id") {
-      Some(UDAValue::Str(value)) if !value.trim().is_empty() => value.trim().to_owned(),
+      Some(UDAValue::Str(value)) if !value.trim().is_empty() => value.trim(),
       _ => return Err("Selected task has no linked Linear issue.".into()),
     };
+    self.run_linear_action(action, issue, &task).await
+  }
+
+  fn linked_linear_issue(task: &Task) -> Option<&str> {
+    let uda = |name| match task.uda().get(name) {
+      Some(UDAValue::Str(value)) if !value.trim().is_empty() => Some(value.trim()),
+      _ => None,
+    };
+    let view_key = uda("view_key");
+    if uda("view_kind") == Some("project") || view_key.is_some_and(|key| key.starts_with("standing:") || key.starts_with("local:")) {
+      return None;
+    }
+    uda("linear_issue_id").or_else(|| {
+      if !has_tag(task, "view") {
+        return None;
+      }
+      uda("view_issue").or_else(|| view_key?.strip_prefix("issue:").map(str::trim).filter(|issue| !issue.is_empty()))
+    })
+  }
+
+  async fn zoom_task_details(&mut self) {
+    if let Some(task) = self.task_current()
+      && let Some(issue) = Self::linked_linear_issue(&task)
+    {
+      if let Err(error) = self.run_linear_action("details", issue, &task).await {
+        self.error = Some(error);
+        self.mode = Mode::Tasks(Action::Error);
+      }
+    } else {
+      self.task_report_info_show = !self.task_report_info_show;
+    }
+  }
+
+  async fn run_linear_action(&mut self, action: &str, issue: &str, task: &Task) -> Result<(), String> {
     // assign writes one line here once Linear confirms the change.
     let outcome = std::env::temp_dir().join(format!("taskwarrior-tui-triage-{}.txt", Uuid::new_v4()));
-    let mut command = self.linear_triage_command(action, &issue, &task, &outcome);
+    let mut command = self.linear_triage_command(action, issue, task, &outcome);
     self.wait_for_writes();
     self.pause_tui().await.map_err(|e| e.to_string())?;
     let status = command.status();
     self.resume_tui().await.map_err(|e| e.to_string())?;
-    let label = std::fs::read_to_string(&outcome).ok();
-    let _ = std::fs::remove_file(&outcome);
-    self.sync_after_triage(label)?;
+    let operation = if action == "details" {
+      "Linear details"
+    } else {
+      let label = std::fs::read_to_string(&outcome).ok();
+      let _ = std::fs::remove_file(&outcome);
+      self.sync_after_triage(label)?;
+      "Linear Triage"
+    };
     match status {
       Ok(status) if status.success() => Ok(()),
-      Ok(status) => Err(format!("Linear Triage failed ({status}).")),
-      Err(error) => Err(format!("Could not start Linear Triage: {error}")),
+      Ok(status) => Err(format!("{operation} failed ({status}).")),
+      Err(error) => Err(format!("Could not start {operation}: {error}")),
     }
   }
 
@@ -5135,7 +5174,7 @@ impl TaskwarriorTui {
               }
             }
           } else if input == self.keyconfig.zoom {
-            self.task_report_info_show = !self.task_report_info_show;
+            self.zoom_task_details().await;
           } else if input == self.keyconfig.transpose {
             self.toggle_task_info_location();
           } else if input == self.keyconfig.context_menu {
@@ -5187,6 +5226,8 @@ impl TaskwarriorTui {
                 self.update(false).await?;
               }
             }
+          } else if input == KeyCode::Char('Z') && self.keyconfig.zoom == KeyCode::Char('z') {
+            self.zoom_task_details().await;
           }
         }
         Action::ContextMenu => {
@@ -7564,6 +7605,30 @@ mod tests {
       .unwrap_or_default();
     assert!(footer.contains("[Syncing ENG-1 → Dmytro, draft queued…]"), "{footer}");
     assert!(footer.contains("7 assign") && footer.contains("z details"), "{footer}");
+  }
+
+  #[test]
+  fn test_linear_details_resolves_the_selected_row() {
+    let tasks = import(
+      r#"[
+        {"uuid":"00000000-0000-0000-0000-000000000001","status":"pending","entry":"20260101T000000Z",
+         "description":"Linked task","linear_issue_id":" ENG-1 "},
+        {"uuid":"00000000-0000-0000-0000-000000000002","status":"pending","entry":"20260101T000000Z",
+         "description":"Local task","linear_issue_id":" "},
+        {"uuid":"00000000-0000-0000-0000-000000000003","status":"pending","entry":"20260101T000000Z",
+         "description":"Issue mirror","tags":["view"],"view_issue":"ENG-2"},
+        {"uuid":"00000000-0000-0000-0000-000000000004","status":"pending","entry":"20260101T000000Z",
+         "description":"Older issue mirror","tags":["view"],"view_key":"issue:ENG-3"},
+        {"uuid":"00000000-0000-0000-0000-000000000005","status":"pending","entry":"20260101T000000Z",
+         "description":"Project header","view_kind":"project","linear_issue_id":"ENG-4"}
+      ]"#
+        .as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+      tasks.iter().map(TaskwarriorTui::linked_linear_issue).collect::<Vec<_>>(),
+      [Some("ENG-1"), None, Some("ENG-2"), Some("ENG-3"), None]
+    );
   }
 
   async fn test_triage_keys_and_footer() {
