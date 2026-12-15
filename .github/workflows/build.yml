@@ -71,7 +71,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: 10.7
     steps:
       - uses: actions/checkout@v7
-      - uses: jdx/mise-action@v4.3.0
+      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: cargo-${{ runner.os }}-${{ matrix.target }}
